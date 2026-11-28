@@ -92,8 +92,24 @@ export interface RadarMetadata {
   provenance: DataProvenance;
 }
 
-export type StationProvider = 'waqi' | 'openaq';
-export type StationFreshness = 'live' | 'recent' | 'stale' | 'unknown';
+export type StationProvider = 'waqi' | 'openaq' | 'xkdr';
+export type StationFreshness = 'live' | 'recent' | 'stale' | 'historical' | 'unknown';
+export type AqiStandard = 'us_aqi' | 'eu_aqi' | 'cpcb_aqi' | 'raw_concentration';
+export type ProviderId =
+  | 'waqi'
+  | 'openaq'
+  | 'xkdr'
+  | 'open_meteo_aq'
+  | 'open_meteo_weather'
+  | 'rainviewer';
+export type ProviderErrorCategory =
+  | 'rate_limit'
+  | 'timeout'
+  | 'auth'
+  | 'network'
+  | 'upstream_error'
+  | 'parse_error'
+  | 'unconfigured';
 
 export interface StationPollutantReading {
   parameter: 'pm25' | 'pm10' | 'no2' | 'o3' | 'so2' | 'co';
@@ -136,6 +152,7 @@ export interface GroundStationsResponse {
   providers: {
     waqi: ProviderStatusInfo;
     openaq: ProviderStatusInfo;
+    xkdr?: ProviderStatusInfo;
   };
 }
 
@@ -155,7 +172,10 @@ export interface MeasuredStationSummary {
   provider: string;
   distanceKm: number;
   aqi: number | null;
+  aqiScale?: AqiStandard | string;
   timestamp: string | null;
+  freshness?: StationFreshness;
+  attribution?: string;
   pollutants: Array<{
     parameter: string;
     label: string;
@@ -165,6 +185,23 @@ export interface MeasuredStationSummary {
   stationUrl?: string;
 }
 
+export interface CanonicalObservation {
+  provider: ProviderId;
+  dataType: 'measured_station' | 'modeled_air_quality' | 'weather' | 'historical_context';
+  provenance: DataProvenance;
+  freshness: StationFreshness;
+  originalAqi: number | null;
+  aqiScale: AqiStandard;
+  concentrations: Partial<Record<'pm25' | 'pm10' | 'no2' | 'o3' | 'so2' | 'co', { value: number; unit: string }>>;
+  latitude: number;
+  longitude: number;
+  stationDistanceKm?: number;
+  observationTime: string | null;
+  fetchTime: string;
+  attribution: string;
+  cacheEligible: boolean;
+}
+
 export interface AirQualitySnapshot {
   location: LocationInfo;
   timestamp: string;
@@ -172,10 +209,14 @@ export interface AirQualitySnapshot {
   source: string;
   sourceUrl?: string;
   primaryProvenance: DataProvenance;
+  aqiScale?: AqiStandard;
   isFallbackSample: boolean;
+  isPartialLive?: boolean;
   fallbackReason?: string;
+  attributionNotes?: string[];
   measuredStation?: MeasuredStationSummary;
   stationSearchNote?: string;
+  observations?: CanonicalObservation[];
   airQuality: AirQualityMetrics;
   weather: WeatherMetrics;
   hourlyTrend: HourlyTrendPoint[];
@@ -399,4 +440,38 @@ export interface AuthSessionBundle {
 export interface AuthProvidersInfo {
   googleEnabled: boolean;
   emailDeliveryEnabled: boolean;
+}
+
+export interface ProviderTelemetry {
+  provider: ProviderId;
+  displayName: string;
+  dataType: 'measured_station' | 'modeled_air_quality' | 'weather' | 'historical_context' | 'radar';
+  configured: boolean;
+  availability: 'healthy' | 'degraded' | 'rate_limited' | 'circuit_open' | 'unconfigured';
+  circuitState: 'closed' | 'open' | 'half_open';
+  circuitOpenUntil: string | null;
+  cooldownUntil: string | null;
+  lastSuccessAt: string | null;
+  lastObservationTime: string | null;
+  lastFetchTime: string | null;
+  lastErrorCategory: ProviderErrorCategory | null;
+  lastErrorMessage: string | null;
+  recent429Count: number;
+  totalRequests: number;
+  cacheHits: number;
+  staleCacheHits: number;
+  cacheEligible: boolean;
+  attribution: string;
+  termsNote: string;
+}
+
+export interface ProvidersStatusResponse {
+  timestamp: string;
+  overallStatus: 'healthy' | 'degraded' | 'unavailable';
+  cacheStats: {
+    persistentEntries: number;
+    inFlightRequests: number;
+    waqiPersistedCount: 0;
+  };
+  providers: ProviderTelemetry[];
 }

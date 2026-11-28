@@ -6,9 +6,16 @@ import type {
   StationPollutantReading,
   StationProvider,
 } from '../../shared/types.js';
+import {
+  coordCacheKey,
+  executeProviderFetch,
+  isProviderConfigured,
+  ProviderRequestError,
+  readCompliantCache,
+  writeCompliantCache,
+} from './providerOrchestrator.js';
+import { fetchXkdrStationDetail, fetchXkdrStationsInBounds } from './xkdrService.js';
 
-const REQUEST_TIMEOUT_MS = 6000;
-const CACHE_TTL_MS = 3 * 60_000;
 const MAX_STATIONS_RETURNED = 80;
 
 const PARAM_LABELS: Record<StationPollutantReading['parameter'], string> = {
@@ -230,11 +237,13 @@ export function normalizeOpenAqLocation(raw: unknown): GroundStation | null {
     latitude: lat,
     longitude: lon,
     aqi: null, // OpenAQ reports raw concentrations, not overall AQI
+    aqiScale: 'raw_concentration',
     pollutants,
     timestamp,
     freshness: classifyFreshness(timestamp),
     provenance: 'measured',
     stationUrl: `https://explore.openaq.org/locations/${encodeURIComponent(id)}`,
+    attribution: 'OpenAQ v3 Open Air Quality Network',
   };
 }
 
@@ -246,22 +255,6 @@ export function deduplicateStations(stations: GroundStation[]): GroundStation[] 
     }
   }
   return Array.from(seen.values());
-}
-
-const stationsCache = new Map<string, { expiresAt: number; data: GroundStationsResponse }>();
-const detailCache = new Map<string, { expiresAt: number; station: GroundStation }>();
-
-let waqiRateLimitedUntil = 0;
-let openaqRateLimitedUntil = 0;
-
-async function fetchWithTimeout(url: string, headers?: Record<string, string>): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    return await fetch(url, { headers, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 export interface StationBoundsParams {
@@ -285,18 +278,19 @@ export async function fetchGroundStationsByBounds(
 
   const centerLat = Number(((north + south) / 2).toFixed(4));
   const centerLon = spansAntimeridian
-    ? Number((((west + east + 360) / 2) > 180 ? ((west + east + 360) / 2) - 360 : (west + east + 360) / 2).toFixed(4))
+    ? Number(
+        (((west + east + 360) / 2) > 180
+          ? (west + east + 360) / 2 - 360
+          : (west + east + 360) / 2
+        ).toFixed(4)
+      )
     : Number(((west + east) / 2).toFixed(4));
   const approxRadiusKm = Math.round(((north - south) * 111) / 2);
 
   const precision = zoom >= 10 ? 2 : zoom >= 6 ? 1 : 0;
-  const cacheKey = `${north.toFixed(precision)},${south.toFixed(precision)},${east.toFixed(
+  const boundsKey = `${north.toFixed(precision)},${south.toFixed(precision)},${east.toFixed(
     precision
   )},${west.toFixed(precision)},z${zoom}`;
-  const cached = stationsCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return cached.data;
-  }
 
   const waqiToken = (process.env.WAQI_API_TOKEN || process.env.WAQI_API_KEY || '').trim();
   const openaqKey = (process.env.OPENAQ_API_KEY || '').trim();
@@ -308,17 +302,16 @@ export async function fetchGroundStationsByBounds(
   const openaqStatus: ProviderStatusInfo = openaqKey
     ? { configured: true, status: 'ok' }
     : { configured: false, status: 'unconfigured', message: 'OPENAQ_API_KEY not set' };
+  const xkdrEnabled = isProviderConfigured('xkdr');
+  const xkdrStatus: ProviderStatusInfo = xkdrEnabled
+    ? { configured: true, status: 'ok' }
+    : { configured: false, status: 'unconfigured', message: 'XKDR_API_KEY not set in test mode' };
 
   const results: GroundStation[] = [];
 
-  // 1. WAQI Viewport Bounds Query
+  // 1. WAQI Viewport Bounds Query (ephemeral live-only; never persisted to Neon/SQLite cache)
   const waqiPromise = (async () => {
     if (!waqiToken) return;
-    if (Date.now() < waqiRateLimitedUntil) {
-      waqiStatus.status = 'rate_limited';
-      waqiStatus.message = 'WAQI rate-limit cooldown active';
-      return;
-    }
     try {
       const queryBoxes = spansAntimeridian
         ? [
@@ -327,89 +320,134 @@ export async function fetchGroundStationsByBounds(
           ]
         : [`${south.toFixed(4)},${west.toFixed(4)},${north.toFixed(4)},${east.toFixed(4)}`];
 
-      for (const box of queryBoxes) {
+      for (let idx = 0; idx < queryBoxes.length; idx += 1) {
+        const box = queryBoxes[idx];
         const url = `https://api.waqi.info/v2/map/bounds?latlng=${box}&token=${encodeURIComponent(
           waqiToken
         )}`;
-        const res = await fetchWithTimeout(url);
-        if (res.status === 429) {
-          waqiRateLimitedUntil = Date.now() + 60_000;
-          waqiStatus.status = 'rate_limited';
-          waqiStatus.message = 'WAQI rate limit exceeded';
-          return;
-        }
-        if (!res.ok) {
-          waqiStatus.status = 'error';
-          waqiStatus.message = `WAQI HTTP ${res.status}`;
-          return;
-        }
-        const json = (await res.json()) as { status?: string; data?: unknown };
-        if (json.status !== 'ok' || !Array.isArray(json.data)) {
-          waqiStatus.status = 'error';
-          waqiStatus.message = 'Invalid WAQI response or authentication failed';
-          return;
-        }
-        for (const item of json.data) {
-          const normalized = normalizeWaqiBoundsItem(item);
-          if (normalized) results.push(normalized);
-        }
+        const stations = await executeProviderFetch<GroundStation[]>({
+          provider: 'waqi',
+          dedupeKey: `bounds:${boundsKey}:${idx}`,
+          url,
+          parse: async (res) => {
+            const json = (await res.json()) as { status?: string; data?: unknown };
+            if (json.status !== 'ok' || !Array.isArray(json.data)) {
+              throw new ProviderRequestError(
+                'Invalid WAQI response or authentication failed',
+                'parse_error'
+              );
+            }
+            const mapped: GroundStation[] = [];
+            for (const item of json.data) {
+              const normalized = normalizeWaqiBoundsItem(item);
+              if (normalized) {
+                normalized.attribution =
+                  normalized.attribution || 'World Air Quality Index Project + originating EPA';
+                mapped.push(normalized);
+              }
+            }
+            return { data: mapped, observationTime: mapped[0]?.timestamp ?? null };
+          },
+        });
+        results.push(...stations);
       }
-    } catch {
-      waqiStatus.status = 'error';
-      waqiStatus.message = 'WAQI request failed or timed out';
+    } catch (err) {
+      if (err instanceof ProviderRequestError && err.category === 'rate_limit') {
+        waqiStatus.status = 'rate_limited';
+        waqiStatus.message = err.message;
+      } else {
+        waqiStatus.status = 'error';
+        waqiStatus.message = err instanceof Error ? err.message : 'WAQI request failed';
+      }
     }
   })();
 
-  // 2. OpenAQ v3 Locations Query (clamped to OpenAQ's 25 km max radius around viewport center)
+  // 2. OpenAQ v3 Locations Query (terms-compliant persistent cache + SWR)
   const openaqPromise = (async () => {
     if (!openaqKey) return;
-    if (Date.now() < openaqRateLimitedUntil) {
-      openaqStatus.status = 'rate_limited';
-      openaqStatus.message = 'OpenAQ rate-limit cooldown active';
+    const openaqCacheKey = `bounds:${coordCacheKey(centerLat, centerLon, 2)}:r${Math.min(
+      25_000,
+      Math.max(5_000, approxRadiusKm * 1000)
+    )}`;
+    const cached = await readCompliantCache<GroundStation[]>('openaq', openaqCacheKey, true);
+    if (cached && !cached.isStale) {
+      results.push(...cached.data);
       return;
     }
+
     try {
       const radiusMeters = Math.min(25_000, Math.max(5_000, approxRadiusKm * 1000));
       const url = `https://api.openaq.org/v3/locations?coordinates=${centerLat.toFixed(
         4
       )},${centerLon.toFixed(4)}&radius=${radiusMeters}&limit=40`;
-      const res = await fetchWithTimeout(url, { 'X-API-Key': openaqKey });
-      if (res.status === 429) {
-        openaqRateLimitedUntil = Date.now() + 60_000;
+      const stations = await executeProviderFetch<GroundStation[]>({
+        provider: 'openaq',
+        dedupeKey: openaqCacheKey,
+        url,
+        headers: { 'X-API-Key': openaqKey },
+        parse: async (res) => {
+          const json = (await res.json()) as { results?: unknown };
+          if (!Array.isArray(json.results)) {
+            throw new ProviderRequestError('Invalid OpenAQ response', 'parse_error');
+          }
+          const mapped: GroundStation[] = [];
+          for (const item of json.results) {
+            const normalized = normalizeOpenAqLocation(item);
+            if (normalized) mapped.push(normalized);
+          }
+          return { data: mapped, observationTime: mapped[0]?.timestamp ?? null };
+        },
+      });
+      await writeCompliantCache({
+        provider: 'openaq',
+        cacheKey: openaqCacheKey,
+        dataType: 'ground_stations',
+        coordKey: coordCacheKey(centerLat, centerLon),
+        payload: stations,
+        observedAt: stations[0]?.timestamp ?? null,
+        freshTtlMs: 3 * 60_000,
+        staleTtlMs: 30 * 60_000,
+      });
+      results.push(...stations);
+    } catch (err) {
+      if (cached) {
+        results.push(...cached.data);
+      }
+      if (err instanceof ProviderRequestError && err.category === 'rate_limit') {
         openaqStatus.status = 'rate_limited';
-        openaqStatus.message = 'OpenAQ rate limit exceeded';
-        return;
-      }
-      if (res.status === 401 || res.status === 403) {
+        openaqStatus.message = err.message;
+      } else {
         openaqStatus.status = 'error';
-        openaqStatus.message = 'OpenAQ authentication failed';
-        return;
+        openaqStatus.message = err instanceof Error ? err.message : 'OpenAQ request failed';
       }
-      if (!res.ok) {
-        openaqStatus.status = 'error';
-        openaqStatus.message = `OpenAQ HTTP ${res.status}`;
-        return;
-      }
-      const json = (await res.json()) as { results?: unknown };
-      if (!Array.isArray(json.results)) {
-        openaqStatus.status = 'error';
-        openaqStatus.message = 'Invalid OpenAQ response';
-        return;
-      }
-      for (const item of json.results) {
-        const normalized = normalizeOpenAqLocation(item);
-        if (normalized) results.push(normalized);
-      }
-    } catch {
-      openaqStatus.status = 'error';
-      openaqStatus.message = 'OpenAQ request failed or timed out';
     }
   })();
 
-  await Promise.all([waqiPromise, openaqPromise]);
+  // 3. xKDR Historical CPCB CAAQM Archive (India viewport only, explicitly labeled historical)
+  const xkdrPromise = (async () => {
+    if (!xkdrEnabled) return;
+    try {
+      const xkdrStations = await fetchXkdrStationsInBounds({
+        north,
+        south,
+        east,
+        west,
+        limit: 20,
+      });
+      results.push(...xkdrStations);
+    } catch (err) {
+      xkdrStatus.status =
+        err instanceof ProviderRequestError && err.category === 'rate_limit'
+          ? 'rate_limited'
+          : 'error';
+      xkdrStatus.message = err instanceof Error ? err.message : 'xKDR catalog unavailable';
+    }
+  })();
+
+  await Promise.all([waqiPromise, openaqPromise, xkdrPromise]);
 
   const deduped = deduplicateStations(results).slice(0, MAX_STATIONS_RETURNED);
-  const response: GroundStationsResponse = {
+  return {
     stations: deduped,
     center: { latitude: centerLat, longitude: centerLon },
     radiusKm: approxRadiusKm,
@@ -417,12 +455,9 @@ export async function fetchGroundStationsByBounds(
     providers: {
       waqi: waqiStatus,
       openaq: openaqStatus,
+      xkdr: xkdrStatus,
     },
   };
-
-  if (stationsCache.size > 120) stationsCache.clear();
-  stationsCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, data: response });
-  return response;
 }
 
 export async function fetchGroundStations(
@@ -450,10 +485,8 @@ export async function fetchStationDetail(
     return { station: null, error: 'Invalid station identifier.' };
   }
 
-  const cacheKey = `${provider}:${providerId}`;
-  const cached = detailCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { station: cached.station };
+  if (provider === 'xkdr') {
+    return fetchXkdrStationDetail(providerId);
   }
 
   if (provider === 'waqi') {
@@ -464,33 +497,73 @@ export async function fetchStationDetail(
       const url = `https://api.waqi.info/feed/@${encodeURIComponent(
         providerId
       )}/?token=${encodeURIComponent(waqiToken)}`;
-      const res = await fetchWithTimeout(url);
-      if (!res.ok) return { station: null, error: `WAQI HTTP ${res.status}` };
-      const json = (await res.json()) as { status?: string; data?: unknown };
-      if (json.status !== 'ok') return { station: null, error: 'WAQI station feed unavailable.' };
-      const station = normalizeWaqiFeed(json.data, providerId);
-      if (!station) return { station: null, error: 'Unable to parse WAQI station feed.' };
-      detailCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, station });
+      const station = await executeProviderFetch<GroundStation>({
+        provider: 'waqi',
+        dedupeKey: `detail:${providerId}`,
+        url,
+        parse: async (res) => {
+          const json = (await res.json()) as { status?: string; data?: unknown };
+          if (json.status !== 'ok') {
+            throw new ProviderRequestError('WAQI station feed unavailable.', 'upstream_error');
+          }
+          const parsed = normalizeWaqiFeed(json.data, providerId);
+          if (!parsed) {
+            throw new ProviderRequestError('Unable to parse WAQI station feed.', 'parse_error');
+          }
+          return { data: parsed, observationTime: parsed.timestamp };
+        },
+      });
       return { station };
-    } catch {
-      return { station: null, error: 'WAQI station request timed out.' };
+    } catch (err) {
+      return {
+        station: null,
+        error: err instanceof Error ? err.message : 'WAQI station request failed.',
+      };
     }
   }
 
   const openaqKey = (process.env.OPENAQ_API_KEY || '').trim();
   if (!openaqKey) return { station: null, error: 'OPENAQ_API_KEY is not configured.' };
 
+  const cacheKey = `detail:${providerId}`;
+  const cached = await readCompliantCache<GroundStation>('openaq', cacheKey, true);
+  if (cached && !cached.isStale) {
+    return { station: cached.data };
+  }
+
   try {
     const url = `https://api.openaq.org/v3/locations/${encodeURIComponent(providerId)}`;
-    const res = await fetchWithTimeout(url, { 'X-API-Key': openaqKey });
-    if (!res.ok) return { station: null, error: `OpenAQ HTTP ${res.status}` };
-    const json = (await res.json()) as { results?: unknown[] };
-    const rawLoc = Array.isArray(json.results) ? json.results[0] : null;
-    const station = normalizeOpenAqLocation(rawLoc);
-    if (!station) return { station: null, error: 'OpenAQ station not found.' };
-    detailCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, station });
+    const station = await executeProviderFetch<GroundStation>({
+      provider: 'openaq',
+      dedupeKey: cacheKey,
+      url,
+      headers: { 'X-API-Key': openaqKey },
+      parse: async (res) => {
+        const json = (await res.json()) as { results?: unknown[] };
+        const rawLoc = Array.isArray(json.results) ? json.results[0] : null;
+        const parsed = normalizeOpenAqLocation(rawLoc);
+        if (!parsed) {
+          throw new ProviderRequestError('OpenAQ station not found.', 'upstream_error');
+        }
+        return { data: parsed, observationTime: parsed.timestamp };
+      },
+    });
+    await writeCompliantCache({
+      provider: 'openaq',
+      cacheKey,
+      dataType: 'station_detail',
+      coordKey: coordCacheKey(station.latitude, station.longitude),
+      payload: station,
+      observedAt: station.timestamp,
+      freshTtlMs: 3 * 60_000,
+      staleTtlMs: 30 * 60_000,
+    });
     return { station };
-  } catch {
-    return { station: null, error: 'OpenAQ station request timed out.' };
+  } catch (err) {
+    if (cached) return { station: cached.data };
+    return {
+      station: null,
+      error: err instanceof Error ? err.message : 'OpenAQ station request failed.',
+    };
   }
 }

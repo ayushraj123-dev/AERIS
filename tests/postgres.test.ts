@@ -147,10 +147,11 @@ describe('AERIS PostgreSQL Abstraction, Migrations & Transaction Safety', () => 
     expect(db.dialect).toBe('postgres');
 
     const migrations = await db.all<{ version: string; name: string }>(
-      'SELECT version, name FROM schema_migrations'
+      'SELECT version, name FROM schema_migrations ORDER BY version ASC'
     );
-    expect(migrations).toHaveLength(1);
+    expect(migrations).toHaveLength(2);
     expect(migrations[0].version).toBe('001');
+    expect(migrations[1].version).toBe('002');
     expect(getStats().lockAcquires).toBe(1);
     expect(getStats().lockReleases).toBe(1);
 

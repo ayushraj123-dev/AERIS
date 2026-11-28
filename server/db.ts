@@ -231,6 +231,40 @@ const MIGRATIONS: MigrationDefinition[] = [
       );
     `,
   },
+  {
+    version: '002',
+    name: 'provider_cache_tables',
+    sqliteSql: `
+      CREATE TABLE IF NOT EXISTS provider_response_cache (
+        cache_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider IN ('open_meteo_aq', 'open_meteo_weather', 'openaq', 'xkdr', 'geocode', 'radar')),
+        data_type TEXT NOT NULL,
+        coord_key TEXT,
+        payload_json TEXT NOT NULL,
+        observed_at TEXT,
+        fetched_at TEXT NOT NULL,
+        fresh_until TEXT NOT NULL,
+        stale_until TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_stale ON provider_response_cache(stale_until);
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_provider ON provider_response_cache(provider, coord_key);
+    `,
+    postgresSql: `
+      CREATE TABLE IF NOT EXISTS provider_response_cache (
+        cache_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider IN ('open_meteo_aq', 'open_meteo_weather', 'openaq', 'xkdr', 'geocode', 'radar')),
+        data_type TEXT NOT NULL,
+        coord_key TEXT,
+        payload_json TEXT NOT NULL,
+        observed_at TEXT,
+        fetched_at TEXT NOT NULL,
+        fresh_until TEXT NOT NULL,
+        stale_until TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_stale ON provider_response_cache(stale_until);
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_provider ON provider_response_cache(provider, coord_key);
+    `,
+  },
 ];
 
 /**

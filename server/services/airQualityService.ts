@@ -2,6 +2,7 @@ import type {
   AirQualityMetrics,
   AirQualitySnapshot,
   AqiCategory,
+  CanonicalObservation,
   DataProvenance,
   HourlyTrendPoint,
   LocationInfo,
@@ -9,6 +10,13 @@ import type {
   MapGridResponse,
   MeasuredStationSummary,
 } from '../../shared/types.js';
+import {
+  coordCacheKey,
+  executeProviderFetch,
+  readCompliantCache,
+  resetProviderOrchestratorForTests,
+  writeCompliantCache,
+} from './providerOrchestrator.js';
 
 export const PRESET_LOCATIONS: LocationInfo[] = [
   {
@@ -171,6 +179,7 @@ export function resetAirQualityCachesForTests(): void {
   reverseGeocodeCache.clear();
   reverseGeocodeInFlight.clear();
   openMeteoAqCooldownUntil = 0;
+  resetProviderOrchestratorForTests();
 }
 
 function parseRetryAfterMs(headerVal: string | null): number | null {
@@ -590,18 +599,47 @@ function fuseOpenAqMeasurements(
   return { fusedCount, nearestStationName, nearestDistanceKm };
 }
 
-export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<AirQualitySnapshot> {
-  const cacheKey = `${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`;
-  const now = Date.now();
-  const cached = snapshotCache.get(cacheKey);
-  if (cached && cached.freshUntil > now) {
-    return {
-      ...cached.data,
-      location: { ...location, timezone: cached.data.location.timezone || location.timezone },
-    };
-  }
+interface OpenMeteoAqPayload {
+  timezone?: string;
+  utc_offset_seconds?: number;
+  current?: {
+    time: string;
+    us_aqi?: number | null;
+    european_aqi?: number | null;
+    pm10?: number | null;
+    pm2_5?: number | null;
+    carbon_monoxide?: number | null;
+    nitrogen_dioxide?: number | null;
+    sulphur_dioxide?: number | null;
+    ozone?: number | null;
+  };
+  hourly?: {
+    time: string[];
+    us_aqi?: Array<number | null>;
+    pm2_5?: Array<number | null>;
+    pm10?: Array<number | null>;
+  };
+}
 
-  const existingInFlight = snapshotInFlight.get(cacheKey);
+interface OpenMeteoWxPayload {
+  utc_offset_seconds?: number;
+  current?: {
+    time?: string;
+    temperature_2m?: number | null;
+    relative_humidity_2m?: number | null;
+    precipitation?: number | null;
+    surface_pressure?: number | null;
+    wind_speed_10m?: number | null;
+    wind_direction_10m?: number | null;
+  };
+  hourly?: { wind_speed_10m?: Array<number | null> };
+}
+
+export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<AirQualitySnapshot> {
+  const cKey = coordCacheKey(location.latitude, location.longitude, 2);
+  const exactInFlightKey = `${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`;
+
+  const existingInFlight = snapshotInFlight.get(exactInFlightKey);
   if (existingInFlight) {
     return existingInFlight;
   }
@@ -614,282 +652,388 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
     const waqiToken = (process.env.WAQI_API_TOKEN || process.env.WAQI_API_KEY || '').trim();
     const openaqKey = (process.env.OPENAQ_API_KEY || '').trim();
 
-    try {
-      const [aqRes, wxRes, waqiRes, openaqRes] = await Promise.all([
-        fetchOpenMeteoWithResilience(aqUrl, 6500, true),
-        fetchOpenMeteoWithResilience(weatherUrl, 6500, false),
-        waqiToken
-          ? fetchWithTimeout(
-              `https://api.waqi.info/feed/geo:${location.latitude};${location.longitude}/?token=${encodeURIComponent(
-                waqiToken
-              )}`,
-              6000
-            ).catch(() => null)
-          : Promise.resolve(null),
-        openaqKey
-          ? fetchWithTimeout(
-              `https://api.openaq.org/v3/locations?coordinates=${location.latitude},${location.longitude}&radius=25000&limit=5`,
-              6000,
-              { 'X-API-Key': openaqKey }
-            ).catch(() => null)
-          : Promise.resolve(null),
-      ]);
+    let aqErrorMsg: string | null = null;
+    let aqIsStale = false;
+    let wxIsStale = false;
 
-      let wxCurrent: {
-        time?: string;
-        temperature_2m?: number | null;
-        relative_humidity_2m?: number | null;
-        precipitation?: number | null;
-        surface_pressure?: number | null;
-        wind_speed_10m?: number | null;
-        wind_direction_10m?: number | null;
-      } = {};
-      let wxHourlyWind: Array<number | null> = [];
-      let wxUtcOffset: number | undefined;
-
-      if (wxRes && wxRes.ok) {
-        const wxData = (await wxRes.json()) as {
-          utc_offset_seconds?: number;
-          current?: typeof wxCurrent;
-          hourly?: { wind_speed_10m?: Array<number | null> };
-        };
-        wxCurrent = wxData.current ?? {};
-        wxHourlyWind = wxData.hourly?.wind_speed_10m ?? [];
-        wxUtcOffset = wxData.utc_offset_seconds;
+    // 1. Open-Meteo CAMS Air Quality (persistent cache + SWR; never blocks WAQI)
+    const aqPromise = (async (): Promise<OpenMeteoAqPayload | null> => {
+      const cachedAq = await readCompliantCache<OpenMeteoAqPayload>('open_meteo_aq', `aq:${cKey}`, true);
+      if (cachedAq && !cachedAq.isStale) {
+        return cachedAq.data;
       }
-
-      let waqiFusion: WaqiFusionResult = {};
-      if (waqiRes && waqiRes.ok) {
-        try {
-          const waqiJson = (await waqiRes.json()) as unknown;
-          waqiFusion = parseWaqiStationFusion(waqiJson, location);
-        } catch {
-          // Non-fatal
+      try {
+        const fresh = await executeProviderFetch<OpenMeteoAqPayload>({
+          provider: 'open_meteo_aq',
+          dedupeKey: `aq:${cKey}`,
+          url: aqUrl,
+          parse: async (res) => {
+            const data = (await res.json()) as OpenMeteoAqPayload;
+            return { data, observationTime: data.current?.time ?? null };
+          },
+        });
+        await writeCompliantCache({
+          provider: 'open_meteo_aq',
+          cacheKey: `aq:${cKey}`,
+          dataType: 'air_quality_snapshot',
+          coordKey: cKey,
+          payload: fresh,
+          observedAt: fresh.current?.time ?? null,
+          freshTtlMs: SNAPSHOT_FRESH_TTL_MS,
+          staleTtlMs: SNAPSHOT_STALE_TTL_MS,
+        });
+        return fresh;
+      } catch (err) {
+        aqErrorMsg = err instanceof Error ? err.message : 'Open-Meteo Air Quality unavailable';
+        if (cachedAq) {
+          aqIsStale = true;
+          return cachedAq.data;
         }
+        return null;
       }
+    })();
 
-      if (!aqRes || !aqRes.ok) {
-        const aqStatusMsg = aqRes
-          ? `Open-Meteo Air Quality returned HTTP ${aqRes.status}`
-          : 'Open-Meteo Air Quality temporarily throttled (cooldown active)';
-
-        // 1) Prefer recent cached live snapshot over sample fallback
-        if (cached && cached.staleUntil > Date.now()) {
-          return {
-            ...cached.data,
-            source: `${cached.data.source} (Cached snapshot; ${aqStatusMsg})`,
-            fallbackReason: `${aqStatusMsg}. Displaying last cached live telemetry from ${cached.data.fetchedAt}.`,
-          };
-        }
-
-        // 2) If local WAQI ground station (<= 50 km) is available, return real measured telemetry
-        if (waqiFusion.measuredStation && waqiFusion.usAqi !== undefined) {
-          const windKmh = wxCurrent.wind_speed_10m ?? null;
-          const humidityPct = wxCurrent.relative_humidity_2m ?? null;
-          const partialAirQuality: AirQualityMetrics = {
-            usAqi: waqiFusion.usAqi,
-            europeanAqi: null,
-            category: categorizeUsAqi(waqiFusion.usAqi),
-            pm25: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-            pm10: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-            no2: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-            o3: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-            so2: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-            co: { value: null, unit: 'µg/m³', provenance: 'modeled' },
-          };
-
-          if (openaqRes && openaqRes.ok) {
-            try {
-              const openaqJson = (await openaqRes.json()) as unknown;
-              fuseOpenAqMeasurements(openaqJson, location, partialAirQuality);
-            } catch {
-              // ignore
-            }
-          }
-
-          return {
-            location,
-            timestamp: waqiFusion.timestamp || fetchedAt,
-            fetchedAt,
-            source: `WAQI Ground Station (${waqiFusion.measuredStation.name}, ${waqiFusion.measuredStation.distanceKm} km) · ${aqStatusMsg}`,
-            sourceUrl: waqiFusion.sourceUrl,
-            primaryProvenance: 'measured',
-            isFallbackSample: false,
-            fallbackReason: `${aqStatusMsg}. Showing live WAQI ground station AQI${
-              wxRes?.ok ? ' and Open-Meteo Weather' : ''
-            }; hourly CAMS trend unavailable.`,
-            measuredStation: waqiFusion.measuredStation,
-            airQuality: partialAirQuality,
-            weather: {
-              temperatureC: wxCurrent.temperature_2m ?? null,
-              humidityPct,
-              windSpeedKmh: windKmh,
-              windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
-              precipitationMm: wxCurrent.precipitation ?? null,
-              surfacePressureHpa: wxCurrent.surface_pressure ?? null,
-              weatherTimestamp: wxCurrent.time
-                ? formatOffsetIso(wxCurrent.time, wxUtcOffset)
-                : undefined,
-              boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
-              provenance: wxRes?.ok ? 'modeled' : 'sample',
-            },
-            hourlyTrend: [],
-          };
-        }
-
-        throw new Error(aqStatusMsg);
+    // 2. Open-Meteo Weather (persistent cache + SWR; independent of CAMS)
+    const wxPromise = (async (): Promise<OpenMeteoWxPayload | null> => {
+      const cachedWx = await readCompliantCache<OpenMeteoWxPayload>('open_meteo_weather', `wx:${cKey}`, true);
+      if (cachedWx && !cachedWx.isStale) {
+        return cachedWx.data;
       }
+      try {
+        const fresh = await executeProviderFetch<OpenMeteoWxPayload>({
+          provider: 'open_meteo_weather',
+          dedupeKey: `wx:${cKey}`,
+          url: weatherUrl,
+          parse: async (res) => {
+            const data = (await res.json()) as OpenMeteoWxPayload;
+            return { data, observationTime: data.current?.time ?? null };
+          },
+        });
+        await writeCompliantCache({
+          provider: 'open_meteo_weather',
+          cacheKey: `wx:${cKey}`,
+          dataType: 'weather_snapshot',
+          coordKey: cKey,
+          payload: fresh,
+          observedAt: fresh.current?.time ?? null,
+          freshTtlMs: SNAPSHOT_FRESH_TTL_MS,
+          staleTtlMs: SNAPSHOT_STALE_TTL_MS,
+        });
+        return fresh;
+      } catch {
+        if (cachedWx) {
+          wxIsStale = true;
+          return cachedWx.data;
+        }
+        return null;
+      }
+    })();
 
-      const aqData = (await aqRes.json()) as {
-        timezone?: string;
-        utc_offset_seconds?: number;
-        current?: {
-          time: string;
-          us_aqi?: number | null;
-          european_aqi?: number | null;
-          pm10?: number | null;
-          pm2_5?: number | null;
-          carbon_monoxide?: number | null;
-          nitrogen_dioxide?: number | null;
-          sulphur_dioxide?: number | null;
-          ozone?: number | null;
-        };
-        hourly?: {
-          time: string[];
-          us_aqi?: Array<number | null>;
-          pm2_5?: Array<number | null>;
-          pm10?: Array<number | null>;
-        };
-      };
+    // 3. WAQI Ground Station (ephemeral live-only; NEVER persisted to DB/cache per WAQI ToS)
+    const waqiPromise = (async (): Promise<WaqiFusionResult> => {
+      if (!waqiToken) return {};
+      try {
+        const raw = await executeProviderFetch<unknown>({
+          provider: 'waqi',
+          dedupeKey: `geo:${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`,
+          url: `https://api.waqi.info/feed/geo:${location.latitude};${location.longitude}/?token=${encodeURIComponent(
+            waqiToken
+          )}`,
+          parse: async (res) => {
+            const json = await res.json();
+            return { data: json };
+          },
+        });
+        return parseWaqiStationFusion(raw, location);
+      } catch {
+        return {};
+      }
+    })();
 
-      const current = aqData.current;
-      let usAqi = current?.us_aqi ?? null;
-      const utcOffset = aqData.utc_offset_seconds;
-      const currentTimeStr = current?.time
-        ? formatOffsetIso(current.time, utcOffset)
-        : fetchedAt;
-      const currentEpoch = Date.parse(currentTimeStr);
+    // 4. OpenAQ v3 Ground Measurements (persistent cache + SWR when OPENAQ_API_KEY configured)
+    const openaqPromise = (async (): Promise<unknown> => {
+      if (!openaqKey) return null;
+      const oaKey = `oa:${cKey}`;
+      const cachedOa = await readCompliantCache<unknown>('openaq', oaKey, true);
+      if (cachedOa && !cachedOa.isStale) {
+        return cachedOa.data;
+      }
+      try {
+        const fresh = await executeProviderFetch<unknown>({
+          provider: 'openaq',
+          dedupeKey: oaKey,
+          url: `https://api.openaq.org/v3/locations?coordinates=${location.latitude},${location.longitude}&radius=25000&limit=5`,
+          headers: { 'X-API-Key': openaqKey },
+          parse: async (res) => ({ data: await res.json() }),
+        });
+        await writeCompliantCache({
+          provider: 'openaq',
+          cacheKey: oaKey,
+          dataType: 'openaq_nearby',
+          coordKey: cKey,
+          payload: fresh,
+          observedAt: fetchedAt,
+          freshTtlMs: 3 * 60_000,
+          staleTtlMs: 30 * 60_000,
+        });
+        return fresh;
+      } catch {
+        return cachedOa ? cachedOa.data : null;
+      }
+    })();
 
-      const hourlyTimes = aqData.hourly?.time ?? [];
-      const hourlyTrend: HourlyTrendPoint[] = hourlyTimes.map((rawTimeStr, idx) => {
-        const timeStr = formatOffsetIso(rawTimeStr, utcOffset);
-        const pointEpoch = Date.parse(timeStr);
-        const isForecast =
-          !Number.isNaN(currentEpoch) && !Number.isNaN(pointEpoch) && pointEpoch > currentEpoch;
-        return {
-          time: timeStr,
-          label: rawTimeStr.slice(11, 16),
-          usAqi: aqData.hourly?.us_aqi?.[idx] ?? null,
-          pm25: aqData.hourly?.pm2_5?.[idx] ?? null,
-          pm10: aqData.hourly?.pm10?.[idx] ?? null,
-          windSpeedKmh: wxHourlyWind[idx] ?? null,
-          provenance: isForecast ? 'forecast' : 'modeled',
-        };
+    const [aqData, wxData, waqiFusion, openaqJson] = await Promise.all([
+      aqPromise,
+      wxPromise,
+      waqiPromise,
+      openaqPromise,
+    ]);
+
+    const wxCurrent = wxData?.current ?? {};
+    const wxHourlyWind = wxData?.hourly?.wind_speed_10m ?? [];
+    const wxUtcOffset = wxData?.utc_offset_seconds;
+    const windKmh = wxCurrent.wind_speed_10m ?? null;
+    const humidityPct = wxCurrent.relative_humidity_2m ?? null;
+
+    const observations: CanonicalObservation[] = [];
+    const attributionNotes: string[] = [];
+
+    if (waqiFusion.measuredStation) {
+      attributionNotes.push(
+        `World Air Quality Index Project + ${waqiFusion.measuredStation.provider}`
+      );
+      observations.push({
+        provider: 'waqi',
+        dataType: 'measured_station',
+        provenance: 'measured',
+        freshness: 'live',
+        originalAqi: waqiFusion.usAqi ?? null,
+        aqiScale: 'us_aqi',
+        concentrations: {},
+        latitude: location.latitude,
+        longitude: location.longitude,
+        stationDistanceKm: waqiFusion.measuredStation.distanceKm,
+        observationTime: waqiFusion.timestamp ?? null,
+        fetchTime: fetchedAt,
+        attribution: `World Air Quality Index Project + ${waqiFusion.measuredStation.provider}`,
+        cacheEligible: false,
       });
-
-      const windKmh = wxCurrent.wind_speed_10m ?? null;
-      const humidityPct = wxCurrent.relative_humidity_2m ?? null;
-
-      let timestamp = currentTimeStr;
-      let source = 'Open-Meteo CAMS Atmospheric Model & Weather API';
-      let sourceUrl = 'https://open-meteo.com/en/docs/air-quality-api';
-      let primaryProvenance: DataProvenance = 'modeled';
-      let measuredStation: MeasuredStationSummary | undefined;
-      let stationSearchNote: string | undefined;
-
-      if (waqiFusion.measuredStation && waqiFusion.usAqi !== undefined) {
-        usAqi = waqiFusion.usAqi;
-        primaryProvenance = 'measured';
-        timestamp = waqiFusion.timestamp || currentTimeStr;
-        source = waqiFusion.source ?? source;
-        if (waqiFusion.sourceUrl) sourceUrl = waqiFusion.sourceUrl;
-        measuredStation = waqiFusion.measuredStation;
-      } else if (waqiFusion.stationSearchNote) {
-        stationSearchNote = waqiFusion.stationSearchNote;
-      }
-
-      const airQuality: AirQualityMetrics = {
-        usAqi,
-        europeanAqi: current?.european_aqi ?? null,
-        category: categorizeUsAqi(usAqi),
-        pm25: { value: current?.pm2_5 ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        pm10: { value: current?.pm10 ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        no2: { value: current?.nitrogen_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        o3: { value: current?.ozone ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        so2: { value: current?.sulphur_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        co: { value: current?.carbon_monoxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-      };
-
-      if (openaqRes && openaqRes.ok) {
-        try {
-          const openaqJson = (await openaqRes.json()) as unknown;
-          const openaqFusion = fuseOpenAqMeasurements(openaqJson, location, airQuality);
-          if (openaqFusion.fusedCount > 0 && !measuredStation && openaqFusion.nearestStationName) {
-            source = `Open-Meteo CAMS Atmospheric Model + OpenAQ (${openaqFusion.nearestStationName}, ${(
-              openaqFusion.nearestDistanceKm ?? 0
-            ).toFixed(1)} km)`;
-          }
-        } catch {
-          // Non-fatal
-        }
-      }
-
-      const snapshot: AirQualitySnapshot = {
-        location: {
-          ...location,
-          timezone: aqData.timezone ?? location.timezone,
-        },
-        timestamp,
-        fetchedAt,
-        source,
-        sourceUrl,
-        primaryProvenance,
-        isFallbackSample: false,
-        ...(measuredStation ? { measuredStation } : {}),
-        ...(stationSearchNote ? { stationSearchNote } : {}),
-        airQuality,
-        weather: {
-          temperatureC: wxCurrent.temperature_2m ?? null,
-          humidityPct,
-          windSpeedKmh: windKmh,
-          windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
-          precipitationMm: wxCurrent.precipitation ?? null,
-          surfacePressureHpa: wxCurrent.surface_pressure ?? null,
-          weatherTimestamp: wxCurrent.time
-            ? formatOffsetIso(wxCurrent.time, wxUtcOffset ?? utcOffset)
-            : undefined,
-          boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
-          provenance: wxRes?.ok ? 'modeled' : 'sample',
-        },
-        hourlyTrend,
-      };
-
-      if (snapshotCache.size > 150) snapshotCache.clear();
-      const cachedAt = Date.now();
-      snapshotCache.set(cacheKey, {
-        freshUntil: cachedAt + SNAPSHOT_FRESH_TTL_MS,
-        staleUntil: cachedAt + SNAPSHOT_STALE_TTL_MS,
-        data: snapshot,
-      });
-
-      return snapshot;
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'External air-quality API unavailable';
-      if (cached && cached.staleUntil > Date.now()) {
-        return {
-          ...cached.data,
-          source: `${cached.data.source} (Cached snapshot; ${message})`,
-          fallbackReason: `${message}. Displaying cached live telemetry from ${cached.data.fetchedAt}.`,
-        };
-      }
-      return buildSampleSnapshot(location, message);
-    } finally {
-      snapshotInFlight.delete(cacheKey);
     }
+
+    // If CAMS AQ failed (e.g. 429) and no cached CAMS data exists, serve partial-live WAQI + Weather
+    if (!aqData) {
+      if (waqiFusion.measuredStation && waqiFusion.usAqi !== undefined) {
+        const partialAirQuality: AirQualityMetrics = {
+          usAqi: waqiFusion.usAqi,
+          europeanAqi: null,
+          category: categorizeUsAqi(waqiFusion.usAqi),
+          pm25: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+          pm10: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+          no2: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+          o3: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+          so2: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+          co: { value: null, unit: 'µg/m³', provenance: 'modeled' },
+        };
+
+        if (openaqJson) {
+          const oaFusion = fuseOpenAqMeasurements(openaqJson, location, partialAirQuality);
+          if (oaFusion.fusedCount > 0) {
+            attributionNotes.push('OpenAQ v3 Open Air Quality Network');
+          }
+        }
+        if (wxData) {
+          attributionNotes.push('Open-Meteo Weather Forecast');
+        }
+
+        const aqStatusMsg = aqErrorMsg || 'Open-Meteo Air Quality temporarily unavailable';
+        return {
+          location,
+          timestamp: waqiFusion.timestamp || fetchedAt,
+          fetchedAt,
+          source: `WAQI Ground Station (${waqiFusion.measuredStation.name}, ${waqiFusion.measuredStation.distanceKm} km) · ${aqStatusMsg}`,
+          sourceUrl: waqiFusion.sourceUrl,
+          primaryProvenance: 'measured',
+          aqiScale: 'us_aqi',
+          isFallbackSample: false,
+          isPartialLive: true,
+          fallbackReason: `${aqStatusMsg}. Showing live WAQI ground station AQI${
+            wxData ? ' and Open-Meteo Weather' : ''
+          }; hourly CAMS trend unavailable.`,
+          attributionNotes,
+          measuredStation: {
+            ...waqiFusion.measuredStation,
+            aqiScale: 'us_aqi',
+            attribution: `World Air Quality Index Project + ${waqiFusion.measuredStation.provider}`,
+          },
+          observations,
+          airQuality: partialAirQuality,
+          weather: {
+            temperatureC: wxCurrent.temperature_2m ?? null,
+            humidityPct,
+            windSpeedKmh: windKmh,
+            windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
+            precipitationMm: wxCurrent.precipitation ?? null,
+            surfacePressureHpa: wxCurrent.surface_pressure ?? null,
+            weatherTimestamp: wxCurrent.time
+              ? formatOffsetIso(wxCurrent.time, wxUtcOffset)
+              : undefined,
+            boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
+            provenance: wxData ? 'modeled' : 'sample',
+          },
+          hourlyTrend: [],
+        };
+      }
+
+      return buildSampleSnapshot(
+        location,
+        aqErrorMsg || 'External air-quality API unavailable'
+      );
+    }
+
+    const current = aqData.current;
+    let usAqi = current?.us_aqi ?? null;
+    const utcOffset = aqData.utc_offset_seconds;
+    const currentTimeStr = current?.time
+      ? formatOffsetIso(current.time, utcOffset)
+      : fetchedAt;
+    const currentEpoch = Date.parse(currentTimeStr);
+
+    attributionNotes.push('Open-Meteo CAMS Atmospheric Model');
+    if (wxData) attributionNotes.push('Open-Meteo Weather Forecast');
+
+    observations.push({
+      provider: 'open_meteo_aq',
+      dataType: 'modeled_air_quality',
+      provenance: 'modeled',
+      freshness: aqIsStale ? 'stale' : 'live',
+      originalAqi: current?.us_aqi ?? null,
+      aqiScale: 'us_aqi',
+      concentrations: {
+        ...(current?.pm2_5 != null ? { pm25: { value: current.pm2_5, unit: 'µg/m³' } } : {}),
+        ...(current?.pm10 != null ? { pm10: { value: current.pm10, unit: 'µg/m³' } } : {}),
+        ...(current?.nitrogen_dioxide != null
+          ? { no2: { value: current.nitrogen_dioxide, unit: 'µg/m³' } }
+          : {}),
+        ...(current?.ozone != null ? { o3: { value: current.ozone, unit: 'µg/m³' } } : {}),
+      },
+      latitude: location.latitude,
+      longitude: location.longitude,
+      observationTime: currentTimeStr,
+      fetchTime: fetchedAt,
+      attribution: 'Open-Meteo CAMS Atmospheric Model',
+      cacheEligible: true,
+    });
+
+    const hourlyTimes = aqData.hourly?.time ?? [];
+    const hourlyTrend: HourlyTrendPoint[] = hourlyTimes.map((rawTimeStr, idx) => {
+      const timeStr = formatOffsetIso(rawTimeStr, utcOffset);
+      const pointEpoch = Date.parse(timeStr);
+      const isForecast =
+        !Number.isNaN(currentEpoch) && !Number.isNaN(pointEpoch) && pointEpoch > currentEpoch;
+      return {
+        time: timeStr,
+        label: rawTimeStr.slice(11, 16),
+        usAqi: aqData?.hourly?.us_aqi?.[idx] ?? null,
+        pm25: aqData?.hourly?.pm2_5?.[idx] ?? null,
+        pm10: aqData?.hourly?.pm10?.[idx] ?? null,
+        windSpeedKmh: wxHourlyWind[idx] ?? null,
+        provenance: isForecast ? 'forecast' : 'modeled',
+      };
+    });
+
+    let timestamp = currentTimeStr;
+    let source = 'Open-Meteo CAMS Atmospheric Model & Weather API';
+    let sourceUrl = 'https://open-meteo.com/en/docs/air-quality-api';
+    let primaryProvenance: DataProvenance = 'modeled';
+    let measuredStation: MeasuredStationSummary | undefined;
+    let stationSearchNote: string | undefined;
+
+    if (waqiFusion.measuredStation && waqiFusion.usAqi !== undefined) {
+      usAqi = waqiFusion.usAqi;
+      primaryProvenance = 'measured';
+      timestamp = waqiFusion.timestamp || currentTimeStr;
+      source = waqiFusion.source ?? source;
+      if (waqiFusion.sourceUrl) sourceUrl = waqiFusion.sourceUrl;
+      measuredStation = {
+        ...waqiFusion.measuredStation,
+        aqiScale: 'us_aqi',
+        attribution: `World Air Quality Index Project + ${waqiFusion.measuredStation.provider}`,
+      };
+    } else if (waqiFusion.stationSearchNote) {
+      stationSearchNote = waqiFusion.stationSearchNote;
+    }
+
+    const airQuality: AirQualityMetrics = {
+      usAqi,
+      europeanAqi: current?.european_aqi ?? null,
+      category: categorizeUsAqi(usAqi),
+      pm25: { value: current?.pm2_5 ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      pm10: { value: current?.pm10 ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      no2: { value: current?.nitrogen_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      o3: { value: current?.ozone ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      so2: { value: current?.sulphur_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      co: { value: current?.carbon_monoxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+    };
+
+    if (openaqJson) {
+      const openaqFusion = fuseOpenAqMeasurements(openaqJson, location, airQuality);
+      if (openaqFusion.fusedCount > 0) {
+        attributionNotes.push('OpenAQ v3 Open Air Quality Network');
+        if (!measuredStation && openaqFusion.nearestStationName) {
+          source = `Open-Meteo CAMS Atmospheric Model + OpenAQ (${openaqFusion.nearestStationName}, ${(
+            openaqFusion.nearestDistanceKm ?? 0
+          ).toFixed(1)} km)`;
+        }
+      }
+    }
+
+    const staleNote =
+      aqIsStale || wxIsStale
+        ? 'Serving cached Open-Meteo CAMS telemetry while upstream cools down.'
+        : undefined;
+
+    return {
+      location: {
+        ...location,
+        timezone: aqData.timezone ?? location.timezone,
+      },
+      timestamp,
+      fetchedAt,
+      source: aqIsStale ? `${source} (Cached CAMS)` : source,
+      sourceUrl,
+      primaryProvenance,
+      aqiScale: 'us_aqi',
+      isFallbackSample: false,
+      isPartialLive: aqIsStale || wxIsStale,
+      ...(staleNote ? { fallbackReason: staleNote } : {}),
+      attributionNotes,
+      ...(measuredStation ? { measuredStation } : {}),
+      ...(stationSearchNote ? { stationSearchNote } : {}),
+      observations,
+      airQuality,
+      weather: {
+        temperatureC: wxCurrent.temperature_2m ?? null,
+        humidityPct,
+        windSpeedKmh: windKmh,
+        windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
+        precipitationMm: wxCurrent.precipitation ?? null,
+        surfacePressureHpa: wxCurrent.surface_pressure ?? null,
+        weatherTimestamp: wxCurrent.time
+          ? formatOffsetIso(wxCurrent.time, wxUtcOffset ?? utcOffset)
+          : undefined,
+        boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
+        provenance: wxData ? 'modeled' : 'sample',
+      },
+      hourlyTrend,
+    };
   })();
 
-  snapshotInFlight.set(cacheKey, work);
-  return work;
+  snapshotInFlight.set(exactInFlightKey, work);
+  try {
+    return await work;
+  } finally {
+    snapshotInFlight.delete(exactInFlightKey);
+  }
 }
 
 export async function reverseGeocodeCoordinates(

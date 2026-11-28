@@ -38,6 +38,7 @@ import {
   fetchGroundStationsByBounds,
   fetchStationDetail,
 } from './services/groundStationService.js';
+import { getProvidersStatus } from './services/providerOrchestrator.js';
 import { getEnvDiagnostics } from './env.js';
 import {
   attachSessionUser,
@@ -222,6 +223,15 @@ export function createApp() {
     });
   });
 
+  app.get('/api/providers/status', async (_req, res) => {
+    try {
+      const status = await getProvidersStatus();
+      res.json(status);
+    } catch {
+      res.status(503).json({ error: 'Provider diagnostics temporarily unavailable.' });
+    }
+  });
+
   app.get('/api/geocode', async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const data = await searchLocations(q);
@@ -307,8 +317,8 @@ export function createApp() {
   app.get('/api/ground-stations/detail', stationRateLimiter, async (req, res) => {
     const provider = req.query.provider;
     const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
-    if (provider !== 'waqi' && provider !== 'openaq') {
-      res.status(400).json({ error: 'Invalid provider (expected waqi or openaq).' });
+    if (provider !== 'waqi' && provider !== 'openaq' && provider !== 'xkdr') {
+      res.status(400).json({ error: 'Invalid provider (expected waqi, openaq, or xkdr).' });
       return;
     }
     if (!id) {

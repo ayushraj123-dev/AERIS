@@ -200,6 +200,7 @@ const LAYER_OPTIONS: Array<{ id: MapLayerType; label: string; short: string }> =
 export function EnvironmentalMapModule({ onboardingMode = false }: { onboardingMode?: boolean }) {
   const {
     location: activeLocation,
+    snapshot: activeSnapshot,
     setLocation,
     setActiveModule,
     setOnboardingMapMode,
@@ -258,6 +259,15 @@ export function EnvironmentalMapModule({ onboardingMode = false }: { onboardingM
       setPointError(null);
       setInspectorOpen(true);
       const cacheKey = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+      if (
+        activeSnapshot &&
+        Math.abs(activeSnapshot.location.latitude - lat) < 0.002 &&
+        Math.abs(activeSnapshot.location.longitude - lon) < 0.002
+      ) {
+        snapshotCacheRef.current.set(cacheKey, activeSnapshot);
+        setSelectedSnapshot(activeSnapshot);
+        return;
+      }
       const cached = snapshotCacheRef.current.get(cacheKey);
       if (cached && !knownLocation) {
         setSelectedSnapshot(cached);
@@ -291,7 +301,7 @@ export function EnvironmentalMapModule({ onboardingMode = false }: { onboardingM
         setLoadingPoint(false);
       }
     },
-    []
+    [activeSnapshot]
   );
 
   const loadGridForViewport = useCallback(async (vp: ViewportBounds, force = false) => {

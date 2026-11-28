@@ -410,6 +410,11 @@ export function DashboardModule() {
                   <span className="font-mono text-[11px] text-[#64748B]">
                     {snapshot.measuredStation.provider}
                   </span>
+                  {snapshot.measuredStation.attribution && (
+                    <span className="text-[11px] text-[#64748B]">
+                      · {snapshot.measuredStation.attribution}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#64748B] tabular-nums">
