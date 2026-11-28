@@ -3,31 +3,7 @@ import type {
   FamilyContextProfile,
   StructuredAIContext,
 } from '../../shared/types';
-
-export const DEFAULT_FAMILY_CONTEXT: FamilyContextProfile = {
-  householdName: 'Sharma Household',
-  householdSize: 4,
-  sensitivities: ['children', 'respiratory_sensitivity'],
-  schedule: {
-    morningCommuteWindow: '07:45 – 08:45',
-    schoolOrCareWindow: '08:00 – 14:30',
-    outdoorExerciseWindow: '17:30 – 18:15',
-    eveningReturnWindow: '18:30 – 20:00',
-  },
-  commuteMode: 'car',
-  commuteDistanceKm: 12,
-  budgetConstraint: 'moderate',
-  equipment: {
-    hepaPurifiers: 1,
-    hasMerv13Hvac: false,
-    hasCorsiRosenthalBox: false,
-    hasIndoorPmMonitor: false,
-    hasWindowSeals: true,
-    hasKitchenExhaust: true,
-  },
-  activityPreferences: ['Evening walk', 'Kids outdoor play', 'Light cycling'],
-  notes: 'Winter smog season; bedroom clean-air priority for child with mild dust/smoke sensitivity.',
-};
+export { DEFAULT_FAMILY_CONTEXT } from '../../shared/defaults';
 
 export function buildStructuredAIContext(
   snapshot: AirQualitySnapshot,

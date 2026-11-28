@@ -1,4 +1,5 @@
 import './env.js';
+import crypto from 'crypto';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
@@ -15,12 +16,21 @@ import {
   generateChatReply,
   generateDailyPlanner,
   generateRecommendation,
+  getAiProviderStatus,
 } from './services/aiService.js';
 import {
   validateBoundsQuery,
+  validateContactPayload,
   validateCoordinates,
+  validateFamilyProfilePayload,
+  validateLedgerEntryPayload,
+  validateLocationPayload,
   validateStructuredContext,
 } from './validation.js';
+import {
+  ContactServiceError,
+  sendContactSubmission,
+} from './services/contactService.js';
 import { createRateLimiter } from './rateLimit.js';
 import { fetchRainViewerMetadata } from './services/radarService.js';
 import {
@@ -29,6 +39,42 @@ import {
   fetchStationDetail,
 } from './services/groundStationService.js';
 import { getEnvDiagnostics } from './env.js';
+import {
+  attachSessionUser,
+  clearSessionCookie,
+  parseCookies,
+  requireAuth,
+  setSessionCookie,
+  type AuthenticatedRequest,
+} from './middleware/auth.js';
+import {
+  addLedgerEntryForUser,
+  addSavedLocationForUser,
+  AuthServiceError,
+  buildGoogleAuthorizeUrl,
+  changeUserPassword,
+  completeGoogleOAuth,
+  deleteUserAccount,
+  getAuthProvidersInfo,
+  getUserBundle,
+  isValidEmail,
+  loginUser,
+  logoutSession,
+  registerUser,
+  removeLedgerEntryForUser,
+  removeSavedLocationForUser,
+  requestPasswordReset,
+  resendVerificationForUser,
+  resetPasswordWithToken,
+  saveFamilyContextForUser,
+  setDefaultSavedLocationForUser,
+  updateModulePreferencesForUser,
+  updateUserAvatar,
+  updateUserProfile,
+  verifyEmailWithToken,
+} from './services/authService.js';
+import type { FamilyContextProfile, StructuredAIContext } from '../shared/types.js';
+import { DEFAULT_FAMILY_CONTEXT } from '../shared/defaults.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -40,14 +86,55 @@ export function createApp() {
 
   const aiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
   const stationRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 45 });
+  const authRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 25 });
+  const contactRateLimiter = createRateLimiter({ windowMs: 15 * 60_000, maxRequests: 5 });
+
+  function handleRouteError(res: express.Response, err: unknown, fallbackMessage: string): void {
+    if (err instanceof AuthServiceError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : fallbackMessage;
+    res.status(500).json({ error: msg });
+  }
+
+  function applyAiPrivacyPolicy(
+    req: AuthenticatedRequest,
+    context: StructuredAIContext
+  ): StructuredAIContext {
+    if (!req.authUser) return context;
+    try {
+      const bundle = getUserBundle(req.authUser.id);
+      if (bundle.profile.privacy.allowAiPersonalization) {
+        return context;
+      }
+      return {
+        ...context,
+        userSchedule: DEFAULT_FAMILY_CONTEXT.schedule,
+        userPreferences: {
+          commuteMode: DEFAULT_FAMILY_CONTEXT.commuteMode,
+          commuteDistanceKm: DEFAULT_FAMILY_CONTEXT.commuteDistanceKm,
+          activityPreferences: [],
+          sensitivities: ['none'],
+          notes: '',
+        },
+        availableResources: {
+          budgetConstraint: 'moderate',
+          equipment: DEFAULT_FAMILY_CONTEXT.equipment,
+        },
+      };
+    } catch {
+      return context;
+    }
+  }
 
   app.get('/api/health', (_req, res) => {
-    const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
-    const hasOpenAi = Boolean(process.env.OPENAI_API_KEY?.trim());
+    const aiStatus = getAiProviderStatus();
     res.json({
       status: 'ok',
       service: 'aeris-api',
-      aiMode: hasGemini ? 'gemini' : hasOpenAi ? 'openai' : 'deterministic_fallback',
+      aiMode: aiStatus.effectiveMode,
+      ai: aiStatus,
       airQualityProvider: 'open-meteo',
       env: getEnvDiagnostics(),
       timestamp: new Date().toISOString(),
@@ -184,14 +271,15 @@ export function createApp() {
     res.json(snapshot);
   });
 
-  app.post('/api/ai/recommend', aiRateLimiter, async (req, res) => {
+  app.post('/api/ai/recommend', aiRateLimiter, attachSessionUser, async (req: AuthenticatedRequest, res) => {
     const check = validateStructuredContext(req.body);
     if (!check.valid) {
       res.status(400).json({ error: check.error });
       return;
     }
     try {
-      const result = await generateRecommendation(check.context);
+      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const result = await generateRecommendation(safeContext);
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to generate recommendation';
@@ -199,14 +287,15 @@ export function createApp() {
     }
   });
 
-  app.post('/api/ai/planner', aiRateLimiter, async (req, res) => {
+  app.post('/api/ai/planner', aiRateLimiter, attachSessionUser, async (req: AuthenticatedRequest, res) => {
     const check = validateStructuredContext(req.body);
     if (!check.valid) {
       res.status(400).json({ error: check.error });
       return;
     }
     try {
-      const result = await generateDailyPlanner(check.context);
+      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const result = await generateDailyPlanner(safeContext);
       res.json(result);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Failed to generate daily plan';
@@ -214,7 +303,7 @@ export function createApp() {
     }
   });
 
-  app.post('/api/ai/chat', aiRateLimiter, async (req, res) => {
+  app.post('/api/ai/chat', aiRateLimiter, attachSessionUser, async (req: AuthenticatedRequest, res) => {
     const check = validateStructuredContext(req.body);
     if (!check.valid) {
       res.status(400).json({ error: check.error });
@@ -241,11 +330,401 @@ export function createApp() {
       : [];
 
     try {
-      const reply = await generateChatReply(check.context, message, history);
+      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const reply = await generateChatReply(safeContext, message, history);
       res.json(reply);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to generate chat response';
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // ==========================================
+  // Authentication, Profile & User Data APIs
+  // ==========================================
+
+  app.get('/api/auth/providers', (_req, res) => {
+    res.json(getAuthProvidersInfo());
+  });
+
+  app.get('/api/auth/session', attachSessionUser, (req: AuthenticatedRequest, res) => {
+    if (!req.authUser) {
+      res.json({ authenticated: false });
+      return;
+    }
+    try {
+      const bundle = getUserBundle(req.authUser.id);
+      res.json(bundle);
+    } catch {
+      clearSessionCookie(res);
+      res.json({ authenticated: false });
+    }
+  });
+
+  app.post('/api/auth/register', authRateLimiter, async (req, res) => {
+    try {
+      const result = await registerUser({
+        fullName: String(req.body?.fullName || ''),
+        email: String(req.body?.email || ''),
+        password: String(req.body?.password || ''),
+        confirmPassword: String(req.body?.confirmPassword || ''),
+        acceptedTerms: Boolean(req.body?.acceptedTerms),
+      });
+      setSessionCookie(res, result.session.token, result.session.maxAgeMs, req);
+      res.status(201).json({
+        ...result.bundle,
+        verificationDelivered: result.verificationDelivered,
+        ...(result.devVerificationPath ? { devVerificationPath: result.devVerificationPath } : {}),
+      });
+    } catch (err) {
+      handleRouteError(res, err, 'Registration failed.');
+    }
+  });
+
+  app.post('/api/auth/login', authRateLimiter, (req, res) => {
+    try {
+      const result = loginUser({
+        email: String(req.body?.email || ''),
+        password: String(req.body?.password || ''),
+        rememberMe: req.body?.rememberMe !== false,
+      });
+      setSessionCookie(res, result.session.token, result.session.maxAgeMs, req);
+      res.json(result.bundle);
+    } catch (err) {
+      handleRouteError(res, err, 'Sign in failed.');
+    }
+  });
+
+  app.post('/api/auth/logout', attachSessionUser, (req: AuthenticatedRequest, res) => {
+    logoutSession(req.authSessionToken);
+    clearSessionCookie(res);
+    res.json({ success: true });
+  });
+
+  app.post('/api/auth/forgot-password', authRateLimiter, async (req, res) => {
+    try {
+      const result = await requestPasswordReset(String(req.body?.email || ''));
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err, 'Could not process recovery request.');
+    }
+  });
+
+  app.post('/api/auth/reset-password', authRateLimiter, (req, res) => {
+    try {
+      resetPasswordWithToken({
+        token: String(req.body?.token || ''),
+        newPassword: String(req.body?.newPassword || ''),
+        confirmPassword: String(req.body?.confirmPassword || ''),
+      });
+      clearSessionCookie(res);
+      res.json({ success: true });
+    } catch (err) {
+      handleRouteError(res, err, 'Password reset failed.');
+    }
+  });
+
+  app.post('/api/auth/verify-email', authRateLimiter, (req, res) => {
+    try {
+      const result = verifyEmailWithToken(String(req.body?.token || ''));
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err, 'Email verification failed.');
+    }
+  });
+
+  app.post('/api/auth/resend-verification', authRateLimiter, requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await resendVerificationForUser(req.authUser!.id);
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to prepare verification link.');
+    }
+  });
+
+  app.get('/api/auth/google', (_req, res) => {
+    try {
+      const state = crypto.randomBytes(24).toString('base64url');
+      res.cookie('aeris_oauth_state', state, {
+        httpOnly: true,
+        sameSite: 'lax',
+        path: '/',
+        maxAge: 10 * 60 * 1000,
+      });
+      const redirectUrl = buildGoogleAuthorizeUrl(state);
+      res.redirect(redirectUrl);
+    } catch (err) {
+      handleRouteError(res, err, 'Google authentication unavailable.');
+    }
+  });
+
+  app.get('/api/auth/google/callback', async (req, res) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const expectedState = cookies.aeris_oauth_state;
+    res.clearCookie('aeris_oauth_state', { path: '/' });
+
+    const code = typeof req.query.code === 'string' ? req.query.code : '';
+    const state = typeof req.query.state === 'string' ? req.query.state : '';
+    if (!code || !state || !expectedState || state !== expectedState) {
+      res.redirect('/signin?error=oauth_state_invalid');
+      return;
+    }
+
+    try {
+      const result = await completeGoogleOAuth(code);
+      setSessionCookie(res, result.session.token, result.session.maxAgeMs, req);
+      res.redirect(result.bundle.profile.onboardingCompleted ? '/' : '/onboarding');
+    } catch {
+      res.redirect('/signin?error=oauth_failed');
+    }
+  });
+
+  app.get('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      res.json({ user: bundle.user, profile: bundle.profile });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load profile.');
+    }
+  });
+
+  app.patch('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const updates: Record<string, unknown> = { ...req.body };
+      if (updates.preferredLocation !== undefined && updates.preferredLocation !== null) {
+        const locCheck = validateLocationPayload(updates.preferredLocation);
+        if (!locCheck.valid) {
+          res.status(400).json({ error: locCheck.error });
+          return;
+        }
+        updates.preferredLocation = locCheck.location;
+      }
+      const profile = updateUserProfile(req.authUser!.id, updates as never);
+      res.json({ profile });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to update profile.');
+    }
+  });
+
+  app.post('/api/profile/avatar', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const profile = updateUserAvatar(req.authUser!.id, req.body?.dataUrl);
+      res.json({ profile });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to update avatar.');
+    }
+  });
+
+  app.delete('/api/profile/avatar', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const profile = updateUserAvatar(req.authUser!.id, null);
+      res.json({ profile });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to remove avatar.');
+    }
+  });
+
+  app.post('/api/profile/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const result = changeUserPassword({
+        userId: req.authUser!.id,
+        currentPassword: String(req.body?.currentPassword || ''),
+        newPassword: String(req.body?.newPassword || ''),
+        confirmPassword: String(req.body?.confirmPassword || ''),
+        currentSessionToken: req.authSessionToken,
+      });
+      setSessionCookie(res, result.session.token, result.session.maxAgeMs, req);
+      res.json({ success: true });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to update password.');
+    }
+  });
+
+  app.delete('/api/account', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      deleteUserAccount({
+        userId: req.authUser!.id,
+        confirmation: String(req.body?.confirmation || ''),
+        currentPassword:
+          typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : undefined,
+      });
+      clearSessionCookie(res);
+      res.json({ success: true });
+    } catch (err) {
+      handleRouteError(res, err, 'Account deletion failed.');
+    }
+  });
+
+  app.get('/api/locations', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      res.json({ savedLocations: bundle.savedLocations });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load saved locations.');
+    }
+  });
+
+  app.post('/api/locations', requireAuth, (req: AuthenticatedRequest, res) => {
+    const locCheck = validateLocationPayload(req.body?.location ?? req.body);
+    if (!locCheck.valid) {
+      res.status(400).json({ error: locCheck.error });
+      return;
+    }
+    try {
+      const savedLocations = addSavedLocationForUser(
+        req.authUser!.id,
+        locCheck.location,
+        req.body?.makeDefault !== false
+      );
+      res.status(201).json({ savedLocations });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to save location.');
+    }
+  });
+
+  app.patch('/api/locations/:id/default', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const result = setDefaultSavedLocationForUser(req.authUser!.id, String(req.params.id));
+      res.json(result);
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to set default location.');
+    }
+  });
+
+  app.delete('/api/locations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const savedLocations = removeSavedLocationForUser(req.authUser!.id, String(req.params.id));
+      res.json({ savedLocations });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to delete saved location.');
+    }
+  });
+
+  app.get('/api/family-context', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      res.json({ familyContext: bundle.familyContext });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load family context.');
+    }
+  });
+
+  app.put('/api/family-context', requireAuth, (req: AuthenticatedRequest, res) => {
+    const check = validateFamilyProfilePayload(req.body?.familyContext ?? req.body);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    try {
+      const familyContext = saveFamilyContextForUser(
+        req.authUser!.id,
+        check.profile as FamilyContextProfile
+      );
+      res.json({ familyContext });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to save family context.');
+    }
+  });
+
+  app.get('/api/ledger', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      res.json({ ledger: bundle.ledger });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load impact ledger.');
+    }
+  });
+
+  app.post('/api/ledger', requireAuth, (req: AuthenticatedRequest, res) => {
+    const check = validateLedgerEntryPayload(req.body?.entry ?? req.body);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+    try {
+      const entry = addLedgerEntryForUser(req.authUser!.id, check.entry);
+      res.status(201).json({ entry });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to add impact ledger entry.');
+    }
+  });
+
+  app.delete('/api/ledger/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      removeLedgerEntryForUser(req.authUser!.id, String(req.params.id));
+      res.json({ success: true });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to delete ledger entry.');
+    }
+  });
+
+  app.get('/api/preferences/modules', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      res.json({ modulePreferences: bundle.modulePreferences });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to load module preferences.');
+    }
+  });
+
+  app.patch('/api/preferences/modules', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const modulePreferences = updateModulePreferencesForUser(req.authUser!.id, req.body || {});
+      res.json({ modulePreferences });
+    } catch (err) {
+      handleRouteError(res, err, 'Failed to update module preferences.');
+    }
+  });
+
+  // ==========================================
+  // Contact Us & Email Delivery
+  // ==========================================
+
+  app.post('/api/contact', requireAuth, contactRateLimiter, async (req: AuthenticatedRequest, res) => {
+    const check = validateContactPayload(req.body);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error });
+      return;
+    }
+
+    try {
+      const bundle = getUserBundle(req.authUser!.id);
+      const authEmail = bundle.user.email.trim().toLowerCase();
+      if (!isValidEmail(authEmail)) {
+        res.status(400).json({ error: 'Authenticated account does not have a valid email address.' });
+        return;
+      }
+      if (check.contact.claimedEmail && check.contact.claimedEmail !== authEmail) {
+        res.status(403).json({
+          error: 'Email mismatch: contact submissions must use your authenticated account email.',
+        });
+        return;
+      }
+
+      const senderName =
+        (bundle.profile.displayName || bundle.user.fullName || 'AERIS User').trim().slice(0, 80);
+
+      const result = await sendContactSubmission({
+        fullName: senderName,
+        email: authEmail,
+        category: check.contact.category,
+        subject: check.contact.subject,
+        message: check.contact.message,
+      });
+
+      res.status(200).json({
+        success: true,
+        id: result.id,
+        deliveredAt: result.deliveredAt,
+        replyTo: authEmail,
+        message: 'Your message has been sent successfully. Thank you for reaching out to AERIS!',
+      });
+    } catch (err) {
+      if (err instanceof ContactServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      handleRouteError(res, err, 'Unable to deliver your message right now.');
     }
   });
 

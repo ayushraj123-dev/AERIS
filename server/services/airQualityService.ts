@@ -1,10 +1,13 @@
 import type {
+  AirQualityMetrics,
   AirQualitySnapshot,
   AqiCategory,
+  DataProvenance,
   HourlyTrendPoint,
   LocationInfo,
   MapGridPoint,
   MapGridResponse,
+  MeasuredStationSummary,
 } from '../../shared/types.js';
 
 export const PRESET_LOCATIONS: LocationInfo[] = [
@@ -98,11 +101,39 @@ function buildBoundaryLayerNote(windKmh: number | null, humidityPct: number | nu
   return 'Moderate airflow; local concentrations still vary near major roadways and during evening cooling.';
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 6000): Promise<Response> {
+const MAX_MEASURED_STATION_DISTANCE_KM = 50;
+
+const POLLUTANT_LABELS: Record<'pm25' | 'pm10' | 'no2' | 'o3' | 'so2' | 'co', string> = {
+  pm25: 'PM2.5',
+  pm10: 'PM10',
+  no2: 'NO₂',
+  o3: 'O₃',
+  so2: 'SO₂',
+  co: 'CO',
+};
+
+type FusablePollutant = keyof typeof POLLUTANT_LABELS;
+
+/** Computes great-circle distance in kilometers between two WGS84 coordinates. */
+export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371 * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
+}
+
+async function fetchWithTimeout(
+  url: string,
+  timeoutMs = 6000,
+  headers?: Record<string, string>
+): Promise<Response> {
   const controller = new AbortController();
   const id = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, { signal: controller.signal });
+    const res = await fetch(url, { signal: controller.signal, headers });
     return res;
   } finally {
     clearTimeout(id);
@@ -223,15 +254,228 @@ export function buildSampleSnapshot(location: LocationInfo, reason: string): Air
   };
 }
 
+function parseFiniteNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '-' || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+interface WaqiFusionResult {
+  measuredStation?: MeasuredStationSummary;
+  stationSearchNote?: string;
+  usAqi?: number;
+  timestamp?: string | null;
+  source?: string;
+  sourceUrl?: string;
+}
+
+function parseWaqiStationFusion(rawJson: unknown, location: LocationInfo): WaqiFusionResult {
+  if (!rawJson || typeof rawJson !== 'object') return {};
+  const payload = rawJson as {
+    status?: unknown;
+    data?: {
+      idx?: unknown;
+      aqi?: unknown;
+      city?: { name?: unknown; geo?: unknown; url?: unknown };
+      time?: { iso?: unknown; s?: unknown };
+      iaqi?: Record<string, { v?: unknown }>;
+    };
+  };
+  if (payload.status !== 'ok' || !payload.data || typeof payload.data !== 'object') {
+    return {};
+  }
+
+  const data = payload.data;
+  const geo = Array.isArray(data.city?.geo) ? data.city.geo : [];
+  if (geo.length < 2) return {};
+  const stationLat = parseFiniteNumber(geo[0]);
+  const stationLon = parseFiniteNumber(geo[1]);
+  if (
+    stationLat === null ||
+    stationLon === null ||
+    stationLat < -90 ||
+    stationLat > 90 ||
+    stationLon < -180 ||
+    stationLon > 180
+  ) {
+    return {};
+  }
+
+  const distanceKm = haversineKm(location.latitude, location.longitude, stationLat, stationLon);
+  const waqiAqi = parseFiniteNumber(data.aqi);
+  const uid = data.idx !== undefined && data.idx !== null ? String(data.idx) : 'nearest';
+  const stationName =
+    typeof data.city?.name === 'string' && data.city.name.trim()
+      ? data.city.name.trim()
+      : `WAQI Station ${uid}`;
+
+  if (distanceKm > MAX_MEASURED_STATION_DISTANCE_KM) {
+    return {
+      stationSearchNote: `Nearest WAQI station is ${Math.round(distanceKm)} km away (>50 km); showing Open-Meteo CAMS regional model.`,
+    };
+  }
+
+  if (waqiAqi === null || waqiAqi < 0) {
+    return {
+      stationSearchNote: `Nearest WAQI station (${stationName}, ${distanceKm.toFixed(1)} km) has no valid current AQI; showing Open-Meteo CAMS regional model.`,
+    };
+  }
+
+  const timestamp =
+    typeof data.time?.iso === 'string' && data.time.iso.trim()
+      ? data.time.iso.trim()
+      : typeof data.time?.s === 'string' && data.time.s.trim()
+      ? data.time.s.trim()
+      : null;
+  const stationUrl =
+    typeof data.city?.url === 'string' &&
+    (data.city.url.startsWith('https://') || data.city.url.startsWith('http://'))
+      ? data.city.url
+      : undefined;
+
+  const pollutants: MeasuredStationSummary['pollutants'] = [];
+  const supportedParams: FusablePollutant[] = ['pm25', 'pm10', 'no2', 'o3', 'so2', 'co'];
+  for (const param of supportedParams) {
+    const val = parseFiniteNumber(data.iaqi?.[param]?.v);
+    if (val !== null) {
+      pollutants.push({
+        parameter: param,
+        label: POLLUTANT_LABELS[param],
+        value: val,
+        unit: 'US AQI sub-index',
+      });
+    }
+  }
+
+  return {
+    usAqi: waqiAqi,
+    timestamp,
+    source: `WAQI Ground Station (${stationName}, ${distanceKm.toFixed(1)} km) + Open-Meteo CAMS Forecast`,
+    sourceUrl: stationUrl,
+    measuredStation: {
+      id: `waqi:${uid}`,
+      name: stationName,
+      provider: 'World Air Quality Index (WAQI)',
+      distanceKm: Number(distanceKm.toFixed(1)),
+      aqi: waqiAqi,
+      timestamp,
+      pollutants,
+      stationUrl,
+    },
+  };
+}
+
+function fuseOpenAqMeasurements(
+  rawJson: unknown,
+  location: LocationInfo,
+  airQuality: AirQualityMetrics
+): { fusedCount: number; nearestStationName?: string; nearestDistanceKm?: number } {
+  if (!rawJson || typeof rawJson !== 'object') return { fusedCount: 0 };
+  const payload = rawJson as {
+    results?: Array<{
+      id?: unknown;
+      name?: unknown;
+      coordinates?: { latitude?: unknown; longitude?: unknown };
+      sensors?: Array<{
+        parameter?: { name?: unknown; units?: unknown };
+        latest?: { value?: unknown };
+      }>;
+    }>;
+  };
+  if (!Array.isArray(payload.results)) return { fusedCount: 0 };
+
+  const candidates = payload.results
+    .map((loc) => {
+      const lat = parseFiniteNumber(loc.coordinates?.latitude);
+      const lon = parseFiniteNumber(loc.coordinates?.longitude);
+      if (lat === null || lon === null || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+        return null;
+      }
+      const distanceKm = haversineKm(location.latitude, location.longitude, lat, lon);
+      return { loc, distanceKm };
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null && item.distanceKm <= MAX_MEASURED_STATION_DISTANCE_KM)
+    .sort((a, b) => a.distanceKm - b.distanceKm);
+
+  const paramMap = new Map<string, FusablePollutant>([
+    ['pm25', 'pm25'],
+    ['pm10', 'pm10'],
+    ['no2', 'no2'],
+    ['o3', 'o3'],
+    ['so2', 'so2'],
+    ['co', 'co'],
+  ]);
+
+  let fusedCount = 0;
+  let nearestStationName: string | undefined;
+  let nearestDistanceKm: number | undefined;
+
+  for (const { loc, distanceKm } of candidates) {
+    if (!Array.isArray(loc.sensors)) continue;
+    let stationContributed = false;
+    for (const sensor of loc.sensors) {
+      const rawParam = typeof sensor.parameter?.name === 'string' ? sensor.parameter.name.toLowerCase() : '';
+      const mapped = paramMap.get(rawParam);
+      if (!mapped || airQuality[mapped].provenance === 'measured') continue;
+
+      const rawUnit =
+        typeof sensor.parameter?.units === 'string'
+          ? sensor.parameter.units.trim().toLowerCase().replace(/\u03bc/g, 'µ')
+          : '';
+      if (rawUnit !== 'µg/m³' && rawUnit !== 'ug/m3') continue;
+
+      const val = parseFiniteNumber(sensor.latest?.value);
+      if (val === null || val < 0) continue;
+
+      airQuality[mapped] = {
+        value: val,
+        unit: 'µg/m³',
+        provenance: 'measured',
+      };
+      fusedCount += 1;
+      stationContributed = true;
+    }
+
+    if (stationContributed && !nearestStationName) {
+      nearestStationName =
+        typeof loc.name === 'string' && loc.name.trim()
+          ? loc.name.trim()
+          : `OpenAQ Station ${loc.id ?? ''}`.trim();
+      nearestDistanceKm = distanceKm;
+    }
+  }
+
+  return { fusedCount, nearestStationName, nearestDistanceKm };
+}
+
 export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<AirQualitySnapshot> {
   const fetchedAt = new Date().toISOString();
   const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${location.latitude}&longitude=${location.longitude}&current=us_aqi,european_aqi,pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone&hourly=pm10,pm2_5,us_aqi&past_hours=12&forecast_hours=24&timezone=auto`;
   const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${location.latitude}&longitude=${location.longitude}&current=temperature_2m,relative_humidity_2m,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m&hourly=wind_speed_10m&past_hours=12&forecast_hours=24&timezone=auto`;
 
+  const waqiToken = (process.env.WAQI_API_TOKEN || process.env.WAQI_API_KEY || '').trim();
+  const openaqKey = (process.env.OPENAQ_API_KEY || '').trim();
+
   try {
-    const [aqRes, wxRes] = await Promise.all([
+    const [aqRes, wxRes, waqiRes, openaqRes] = await Promise.all([
       fetchWithTimeout(aqUrl, 6500),
       fetchWithTimeout(weatherUrl, 6500),
+      waqiToken
+        ? fetchWithTimeout(
+            `https://api.waqi.info/feed/geo:${location.latitude};${location.longitude}/?token=${encodeURIComponent(
+              waqiToken
+            )}`,
+            6000
+          ).catch(() => null)
+        : Promise.resolve(null),
+      openaqKey
+        ? fetchWithTimeout(
+            `https://api.openaq.org/v3/locations?coordinates=${location.latitude},${location.longitude}&radius=25000&limit=5`,
+            6000,
+            { 'X-API-Key': openaqKey }
+          ).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     if (!aqRes.ok) {
@@ -284,7 +528,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
     }
 
     const current = aqData.current;
-    const usAqi = current?.us_aqi ?? null;
+    let usAqi = current?.us_aqi ?? null;
     const utcOffset = aqData.utc_offset_seconds;
     const currentTimeStr = current?.time
       ? formatOffsetIso(current.time, utcOffset)
@@ -311,28 +555,72 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
     const windKmh = wxCurrent.wind_speed_10m ?? null;
     const humidityPct = wxCurrent.relative_humidity_2m ?? null;
 
+    let timestamp = currentTimeStr;
+    let source = 'Open-Meteo CAMS Atmospheric Model & Weather API';
+    let sourceUrl = 'https://open-meteo.com/en/docs/air-quality-api';
+    let primaryProvenance: DataProvenance = 'modeled';
+    let measuredStation: MeasuredStationSummary | undefined;
+    let stationSearchNote: string | undefined;
+
+    if (waqiRes && waqiRes.ok) {
+      try {
+        const waqiJson = (await waqiRes.json()) as unknown;
+        const waqiFusion = parseWaqiStationFusion(waqiJson, location);
+        if (waqiFusion.measuredStation && waqiFusion.usAqi !== undefined) {
+          usAqi = waqiFusion.usAqi;
+          primaryProvenance = 'measured';
+          timestamp = waqiFusion.timestamp || currentTimeStr;
+          source = waqiFusion.source ?? source;
+          if (waqiFusion.sourceUrl) sourceUrl = waqiFusion.sourceUrl;
+          measuredStation = waqiFusion.measuredStation;
+        } else if (waqiFusion.stationSearchNote) {
+          stationSearchNote = waqiFusion.stationSearchNote;
+        }
+      } catch {
+        // Non-fatal: continue with Open-Meteo model
+      }
+    }
+
+    const airQuality: AirQualityMetrics = {
+      usAqi,
+      europeanAqi: current?.european_aqi ?? null,
+      category: categorizeUsAqi(usAqi),
+      pm25: { value: current?.pm2_5 ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      pm10: { value: current?.pm10 ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      no2: { value: current?.nitrogen_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      o3: { value: current?.ozone ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      so2: { value: current?.sulphur_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+      co: { value: current?.carbon_monoxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
+    };
+
+    if (openaqRes && openaqRes.ok) {
+      try {
+        const openaqJson = (await openaqRes.json()) as unknown;
+        const openaqFusion = fuseOpenAqMeasurements(openaqJson, location, airQuality);
+        if (openaqFusion.fusedCount > 0 && !measuredStation && openaqFusion.nearestStationName) {
+          source = `Open-Meteo CAMS Atmospheric Model + OpenAQ (${openaqFusion.nearestStationName}, ${(
+            openaqFusion.nearestDistanceKm ?? 0
+          ).toFixed(1)} km)`;
+        }
+      } catch {
+        // Non-fatal: continue with Open-Meteo / WAQI values
+      }
+    }
+
     return {
       location: {
         ...location,
         timezone: aqData.timezone ?? location.timezone,
       },
-      timestamp: currentTimeStr,
+      timestamp,
       fetchedAt,
-      source: 'Open-Meteo CAMS Atmospheric Model & Weather API',
-      sourceUrl: 'https://open-meteo.com/en/docs/air-quality-api',
-      primaryProvenance: 'modeled',
+      source,
+      sourceUrl,
+      primaryProvenance,
       isFallbackSample: false,
-      airQuality: {
-        usAqi,
-        europeanAqi: current?.european_aqi ?? null,
-        category: categorizeUsAqi(usAqi),
-        pm25: { value: current?.pm2_5 ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        pm10: { value: current?.pm10 ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        no2: { value: current?.nitrogen_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        o3: { value: current?.ozone ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        so2: { value: current?.sulphur_dioxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-        co: { value: current?.carbon_monoxide ?? null, unit: 'µg/m³', provenance: 'modeled' },
-      },
+      ...(measuredStation ? { measuredStation } : {}),
+      ...(stationSearchNote ? { stationSearchNote } : {}),
+      airQuality,
       weather: {
         temperatureC: wxCurrent.temperature_2m ?? null,
         humidityPct,

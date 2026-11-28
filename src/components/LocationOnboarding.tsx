@@ -6,11 +6,14 @@ import {
   Globe2,
   Loader2,
   Lock,
+  LogIn,
   Map as MapIcon,
   MapPin,
   Search,
+  UserPlus,
   Wind,
 } from 'lucide-react';
+import { useAuth } from '@/context/AuthContext';
 import { useAeris } from '@/context/AerisContext';
 import {
   PRESET_CITIES,
@@ -18,10 +21,13 @@ import {
   searchCities,
 } from '@/lib/locationService';
 import type { LocationInfo } from '../../shared/types';
-import { Badge, Button, Card, CardContent, Input } from '@/components/ui/primitives';
+import { AtmosphericCanvas } from './AtmosphericCanvas';
+import { AERIS_SPRING, LivePulse } from './ui/motion';
+import { Badge, Button, Input, Surface } from '@/components/ui/primitives';
 
 export function LocationOnboarding() {
-  const { setLocation, setUserGeolocation, setOnboardingMapMode } = useAeris();
+  const { user } = useAuth();
+  const { setLocation, setUserGeolocation, setOnboardingMapMode, navigate } = useAeris();
 
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<LocationInfo[]>([]);
@@ -32,7 +38,6 @@ export function LocationOnboarding() {
   const [geoLoading, setGeoLoading] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
 
-  // Debounced city search
   useEffect(() => {
     const trimmed = query.trim();
     if (trimmed.length < 2) {
@@ -110,176 +115,247 @@ export function LocationOnboarding() {
   }
 
   return (
-    <div className="min-h-screen flex items-center justify-center px-4 py-10">
+    <div className="relative min-h-screen flex items-center justify-center px-4 py-12">
+      <AtmosphericCanvas activeModule="dashboard" usAqi={null} />
+
       <motion.div
-        initial={{ opacity: 0, y: 12 }}
+        initial={{ opacity: 0, y: 16 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.3 }}
-        className="w-full max-w-3xl space-y-6"
+        transition={AERIS_SPRING}
+        className="relative z-10 w-full max-w-2xl space-y-7"
       >
-        {/* Brand Header */}
-        <div className="text-center space-y-3">
-          <div className="inline-flex items-center gap-3 px-4 py-2 rounded-2xl border border-teal-500/25 bg-teal-500/10">
-            <div className="h-8 w-8 rounded-xl bg-gradient-to-br from-teal-400 to-emerald-500 flex items-center justify-center">
-              <Wind className="h-4 w-4 text-slate-950" />
+        {/* Kinetic Sky Masthead & Graphic Emblem */}
+        <div className="text-center space-y-4">
+          <div className="flex flex-col items-center gap-3">
+            {/* Pure SVG Kinetic Wind & Sky Instrument Emblem (solid vector strokes) */}
+            <svg
+              viewBox="0 0 96 64"
+              className="h-14 w-22"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="48" cy="32" r="24" fill="#E0F2FE" stroke="#0EA5E9" strokeWidth="1.5" />
+              <circle
+                cx="48"
+                cy="32"
+                r="16"
+                fill="#FFFFFF"
+                stroke="#10B981"
+                strokeWidth="1.5"
+                strokeDasharray="4 4"
+              />
+              <path
+                d="M14 28 C 28 20, 42 36, 62 24 C 70 19, 78 22, 84 26"
+                stroke="#1D4ED8"
+                strokeWidth="2.5"
+                strokeLinecap="round"
+                className="aeris-breeze-flow"
+                strokeDasharray="24 8"
+              />
+              <path
+                d="M18 38 C 32 32, 46 44, 66 34 C 74 30, 80 34, 86 38"
+                stroke="#F97316"
+                strokeWidth="2"
+                strokeLinecap="round"
+                className="aeris-breeze-flow-slow"
+                strokeDasharray="16 10"
+              />
+              <circle cx="72" cy="18" r="4" fill="#10B981" />
+            </svg>
+
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <div className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-[#D3DCE8] bg-white shadow-[0_4px_14px_rgba(14,23,38,0.06)]">
+                <div className="relative h-6 w-6 rounded-lg bg-[#1D4ED8] flex items-center justify-center">
+                  <Wind className="h-3.5 w-3.5 text-white" />
+                </div>
+                <span className="font-[var(--font-display)] font-extrabold tracking-tight text-sm text-[#0E1726]">
+                  AERIS
+                </span>
+                <span className="h-3.5 w-px bg-[#D3DCE8]" />
+                <span className="flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.12em] text-[#0284C7]">
+                  <LivePulse color="#10B981" />
+                  Kinetic Air Observatory
+                </span>
+              </div>
+
+              {!user && (
+                <div className="inline-flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => navigate('signin')}
+                  >
+                    <LogIn className="h-3.5 w-3.5 text-[#0284C7]" />
+                    Sign In
+                  </Button>
+                  <Button type="button" size="sm" onClick={() => navigate('signup')}>
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Create Account
+                  </Button>
+                </div>
+              )}
             </div>
-            <span className="font-[var(--font-display)] font-bold tracking-tight text-lg text-slate-50">
-              AERIS
-            </span>
-            <Badge variant="mint">Urban Air Intelligence</Badge>
           </div>
 
-          <h1 className="font-[var(--font-display)] text-2xl sm:text-3xl font-bold tracking-tight text-slate-50">
-            Select Your Monitoring Location
+          <h1 className="font-[var(--font-display)] text-4xl sm:text-5xl font-extrabold tracking-tight leading-[1.06] text-[#0E1726]">
+            Breathe with live{' '}
+            <span className="text-[#0284C7]">atmospheric clarity</span>
           </h1>
-          <p className="text-sm sm:text-base text-slate-300 max-w-xl mx-auto leading-relaxed">
-            AERIS needs a city or coordinates to load local air quality, weather dispersion, and
-            context-aware family guidance. We never assume a default city or request your location
-            automatically.
+          <p className="text-sm sm:text-base text-[#334155] max-w-lg mx-auto leading-relaxed">
+            Pin a city or coordinates to launch live particulate tracking, wind dispersion,
+            and personalized household air guidance.
           </p>
         </div>
 
-        {/* Main Onboarding Card */}
-        <Card className="border-slate-800/90">
-          <CardContent className="pt-6 space-y-6">
-            {/* Primary Actions: Browser Geolocation & Interactive Map */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <Button
-                type="button"
-                size="lg"
-                onClick={() => void handleUseCurrentLocation()}
-                disabled={geoLoading}
-                className="w-full justify-center"
-              >
-                {geoLoading ? (
+        <Surface variant="elevated" className="p-6 sm:p-7 space-y-6">
+          {/* Primary Action Row */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Button
+              type="button"
+              size="lg"
+              onClick={() => void handleUseCurrentLocation()}
+              disabled={geoLoading}
+              className="w-full"
+            >
+              {geoLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Compass className="h-4 w-4" />
+              )}
+              {geoLoading ? 'Detecting Location...' : 'Use My Current Location'}
+            </Button>
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="lg"
+              onClick={() => setOnboardingMapMode(true)}
+              className="w-full"
+            >
+              <MapIcon className="h-4 w-4 text-[#0284C7]" />
+              Choose Location on Map
+            </Button>
+          </div>
+
+          <div className="flex items-start gap-2.5 text-xs text-[#334155] bg-[#E0F2FE] border border-[#0EA5E9]/30 rounded-xl px-3.5 py-2.5">
+            <Lock className="h-3.5 w-3.5 text-[#059669] shrink-0 mt-0.5" />
+            <span>
+              Browser location permission is optional and never requested automatically. Your chosen
+              location is stored locally in your browser.
+            </span>
+          </div>
+
+          {geoError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2.5 rounded-xl border border-[#F59E0B]/45 bg-[#FEF3C7] px-4 py-3 text-xs sm:text-sm text-[#92400E]"
+            >
+              <AlertCircle className="h-4 w-4 text-[#D97706] shrink-0 mt-0.5" />
+              <span>{geoError}</span>
+            </div>
+          )}
+
+          {/* City Search */}
+          <div className="space-y-3 pt-2 border-t border-[#E2EAF3]">
+            <label
+              htmlFor="onboarding-city-search"
+              className="block font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#64748B]"
+            >
+              Search any city worldwide
+            </label>
+            <form onSubmit={handleManualSearchSubmit} className="flex gap-2">
+              <Input
+                id="onboarding-city-search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Type a city name (e.g., Delhi, Tokyo, Paris, Chicago)..."
+              />
+              <Button type="submit" variant="secondary" disabled={searching || !query.trim()}>
+                {searching ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Compass className="h-4 w-4" />
+                  <Search className="h-4 w-4" />
                 )}
-                {geoLoading ? 'Detecting Location...' : 'Use My Current Location'}
+                <span className="hidden sm:inline">Search</span>
               </Button>
+            </form>
 
-              <Button
-                type="button"
-                variant="secondary"
-                size="lg"
-                onClick={() => setOnboardingMapMode(true)}
-                className="w-full justify-center"
-              >
-                <MapIcon className="h-4 w-4 text-teal-400" />
-                Choose Location on Map
-              </Button>
-            </div>
-
-            <div className="flex items-start gap-2 text-xs text-slate-400 bg-slate-900/60 border border-slate-800/80 rounded-xl px-3.5 py-2.5">
-              <Lock className="h-3.5 w-3.5 text-teal-400 shrink-0 mt-0.5" />
-              <span>
-                Browser location permission is completely optional and only requested when you click
-                <strong className="text-slate-200"> Use My Current Location</strong>. Your selected
-                city is saved locally in your browser.
-              </span>
-            </div>
-
-            {geoError && (
-              <div
-                role="alert"
-                className="flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-xs sm:text-sm text-amber-200"
-              >
-                <AlertCircle className="h-4 w-4 text-amber-300 shrink-0 mt-0.5" />
-                <span>{geoError}</span>
+            {searchError && (
+              <div className="text-xs text-[#E11D48] flex items-center gap-1.5">
+                <AlertCircle className="h-3.5 w-3.5" />
+                {searchError}
               </div>
             )}
 
-            {/* City Search */}
-            <div className="space-y-3">
-              <label
-                htmlFor="onboarding-city-search"
-                className="block text-xs font-semibold uppercase tracking-wider text-slate-400"
-              >
-                Search Any City Worldwide
-              </label>
-              <form onSubmit={handleManualSearchSubmit} className="flex gap-2">
-                <Input
-                  id="onboarding-city-search"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="Type a city name (e.g., Delhi, Tokyo, Paris, Chicago)..."
-                />
-                <Button type="submit" variant="secondary" disabled={searching || !query.trim()}>
-                  {searching ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Search className="h-4 w-4" />
-                  )}
-                  <span className="hidden sm:inline">Search</span>
-                </Button>
-              </form>
+            {hasSearched && !searching && results.length === 0 && !searchError && (
+              <div className="rounded-xl border border-[#D3DCE8] bg-[#F7FAFD] px-4 py-3 text-xs text-[#334155]">
+                No matching cities found for &ldquo;{query}&rdquo;. Try another spelling or pick
+                coordinates on the map.
+              </div>
+            )}
 
-              {searchError && (
-                <div className="text-xs text-rose-300 flex items-center gap-1.5">
-                  <AlertCircle className="h-3.5 w-3.5" />
-                  {searchError}
-                </div>
-              )}
-
-              {hasSearched && !searching && results.length === 0 && !searchError && (
-                <div className="rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-3 text-xs text-slate-400">
-                  No matching cities found for &ldquo;{query}&rdquo;. Try another spelling or pick
-                  coordinates directly on the map.
-                </div>
-              )}
-
-              {results.length > 0 && (
-                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
-                  {results.map((loc, idx) => (
-                    <button
-                      key={`${loc.name}-${loc.latitude}-${idx}`}
-                      type="button"
-                      onClick={() => setLocation(loc)}
-                      className="w-full text-left px-3.5 py-2.5 rounded-xl border border-slate-800/80 bg-slate-900/70 hover:border-teal-500/45 hover:bg-slate-800/75 flex items-center justify-between transition cursor-pointer"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <MapPin className="h-4 w-4 text-teal-400 shrink-0" />
-                        <div>
-                          <div className="text-sm font-medium text-slate-100">{loc.name}</div>
-                          <div className="text-xs text-slate-400">
-                            {[loc.region, loc.country].filter(Boolean).join(', ')}
-                          </div>
+            {results.length > 0 && (
+              <div className="divide-y divide-[#E2EAF3] border border-[#D3DCE8] rounded-xl bg-[#F7FAFD] max-h-52 overflow-y-auto">
+                {results.map((loc, idx) => (
+                  <button
+                    key={`${loc.name}-${loc.latitude}-${idx}`}
+                    type="button"
+                    onClick={() => setLocation(loc)}
+                    className="w-full text-left px-3.5 py-2.5 hover:bg-[#E2EAF3] flex items-center justify-between transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <MapPin className="h-4 w-4 text-[#0284C7] shrink-0" />
+                      <div>
+                        <div className="text-sm font-semibold text-[#0E1726]">{loc.name}</div>
+                        <div className="text-xs text-[#64748B]">
+                          {[loc.region, loc.country].filter(Boolean).join(', ')}
                         </div>
                       </div>
-                      <span className="text-[11px] font-mono text-slate-400">
-                        {loc.latitude.toFixed(2)}, {loc.longitude.toFixed(2)}
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Suggested / Preset Cities */}
-            <div className="pt-2 border-t border-slate-800/80 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                  <Globe2 className="h-3.5 w-3.5 text-teal-400" />
-                  Suggested Example Cities
-                </span>
-                <span className="text-[11px] text-slate-400">Optional quick-select</span>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {PRESET_CITIES.map((city) => (
-                  <button
-                    key={city.name}
-                    type="button"
-                    onClick={() => setLocation(city)}
-                    className="px-3 py-1.5 rounded-xl border border-slate-800 bg-slate-900/70 hover:border-teal-500/40 hover:text-teal-200 text-xs text-slate-300 transition cursor-pointer"
-                  >
-                    {city.name}, {city.country}
+                    </div>
+                    <span className="text-[11px] font-mono text-[#64748B] tabular-nums">
+                      {loc.latitude.toFixed(2)}, {loc.longitude.toFixed(2)}
+                    </span>
                   </button>
                 ))}
               </div>
+            )}
+          </div>
+
+          {/* Preset Cities */}
+          <div className="pt-4 border-t border-[#E2EAF3] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.14em] text-[#64748B] flex items-center gap-1.5">
+                <Globe2 className="h-3.5 w-3.5 text-[#0284C7]" />
+                Reference Stations
+              </span>
+              <Badge variant="cyan">Quick select</Badge>
             </div>
-          </CardContent>
-        </Card>
+            <div className="flex flex-wrap gap-2">
+              {PRESET_CITIES.map((city) => (
+                <button
+                  key={city.name}
+                  type="button"
+                  onClick={() => setLocation(city)}
+                  className="px-3 py-1.5 rounded-full border border-[#D3DCE8] bg-[#F7FAFD] hover:border-[#0284C7] hover:bg-[#E0F2FE] text-xs font-semibold text-[#334155] hover:text-[#075985] transition cursor-pointer"
+                >
+                  {city.name}, {city.country}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-[#E2EAF3] flex items-center justify-between text-xs text-[#64748B]">
+            <span>Need help or want to report a data discrepancy?</span>
+            <button
+              type="button"
+              onClick={() => navigate('contact')}
+              className="font-semibold text-[#0284C7] hover:text-[#1D4ED8] cursor-pointer"
+            >
+              Contact AERIS →
+            </button>
+          </div>
+        </Surface>
       </motion.div>
     </div>
   );

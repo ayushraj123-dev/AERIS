@@ -1,58 +1,155 @@
 @import "tailwindcss";
 
 @theme {
-  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
-  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-display: "Bricolage Grotesque", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
 :root {
-  color-scheme: dark;
-  --aeris-bg: #070b12;
-  --aeris-surface: #0d1420;
-  --aeris-surface-elevated: #131c2b;
-  --aeris-border: rgba(148, 163, 184, 0.14);
-  --aeris-mint: #34d399;
-  --aeris-teal: #14b8a6;
+  color-scheme: light;
+  --aeris-bg: #edf2f8;
+  --aeris-surface: #ffffff;
+  --aeris-surface-elevated: #f7fafd;
+  --aeris-surface-recessed: #e2eaf3;
+  --aeris-surface-ink: #0e1726;
+  --aeris-border: #d3dce8;
+  --aeris-border-strong: #0e1726;
+  --aeris-text: #0e1726;
+  --aeris-text-secondary: #334155;
+  --aeris-text-muted: #64748b;
+  --aeris-sky: #0284c7;
+  --aeris-sky-bright: #0ea5e9;
+  --aeris-mint: #059669;
+  --aeris-mint-bright: #10b981;
+  --aeris-tangerine: #f97316;
+  --aeris-amber: #d97706;
+  --aeris-coral: #e11d48;
+  --aeris-cobalt: #1d4ed8;
 }
 
+html,
 body {
   background-color: var(--aeris-bg);
-  background-image:
-    radial-gradient(ellipse 80% 50% at 15% -10%, rgba(20, 184, 166, 0.12), transparent),
-    radial-gradient(ellipse 60% 40% at 85% 0%, rgba(52, 211, 153, 0.07), transparent);
+  color: var(--aeris-text);
+  font-family: var(--font-sans);
   min-height: 100vh;
+  overflow-x: hidden;
 }
 
-/* Subtle custom scrollbar */
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Living air-current ribbon flow & floating particulate drift */
+@keyframes aeris-breeze-flow {
+  from {
+    stroke-dashoffset: 240;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes aeris-float-sway {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(10px, -14px, 0);
+  }
+}
+
+@keyframes aeris-float-bob {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-8px, -12px, 0) scale(1.06);
+  }
+}
+
+.aeris-breeze-flow {
+  animation: aeris-breeze-flow 14s linear infinite;
+}
+
+.aeris-breeze-flow-slow {
+  animation: aeris-breeze-flow 22s linear infinite;
+}
+
+.aeris-float-sway {
+  animation: aeris-float-sway 11s ease-in-out infinite;
+  will-change: transform;
+}
+
+.aeris-float-bob {
+  animation: aeris-float-bob 9s ease-in-out infinite;
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aeris-breeze-flow,
+  .aeris-breeze-flow-slow,
+  .aeris-float-sway,
+  .aeris-float-bob {
+    animation: none !important;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Crisp Daylight Scrollbar */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #070b12;
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
+  background: rgba(14, 23, 38, 0.18);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(45, 212, 191, 0.45);
+  background: rgba(2, 132, 199, 0.55);
 }
 
-/* Dark slate styling for OpenStreetMap tiles while preserving attribution & labels */
-.aeris-dark-tiles {
-  filter: brightness(0.82) invert(1) contrast(1.08) hue-rotate(195deg) saturate(0.75);
+/* Crisp modern daytime cartographic styling for OpenStreetMap tiles */
+.aeris-dark-tiles,
+.aeris-archival-tiles {
+  filter: saturate(0.95) contrast(1.03) brightness(1);
 }
 .leaflet-container {
-  background: #070b12;
+  background: #e2eaf3;
   font-family: var(--font-sans);
 }
+.leaflet-control-zoom {
+  border: 1px solid #d3dce8 !important;
+  border-radius: 12px !important;
+  overflow: hidden;
+  box-shadow: 0 8px 24px rgba(14, 23, 38, 0.08) !important;
+}
+.leaflet-control-zoom a {
+  background: #ffffff !important;
+  color: #0e1726 !important;
+  border-bottom: 1px solid #e2eaf3 !important;
+}
+.leaflet-control-zoom a:hover {
+  background: #f7fafd !important;
+  color: #0284c7 !important;
+}
 .leaflet-control-attribution {
-  background: rgba(7, 11, 18, 0.82) !important;
-  color: #94a3b8 !important;
+  background: #ffffff !important;
+  color: #64748b !important;
   font-size: 10px !important;
+  border-top: 1px solid #d3dce8;
+  border-left: 1px solid #d3dce8;
 }
 .leaflet-control-attribution a {
-  color: #2dd4bf !important;
+  color: #1d4ed8 !important;
 }

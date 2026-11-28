@@ -1,14 +1,25 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   buildSampleSnapshot,
   categorizeUsAqi,
+  fetchAirQualitySnapshot,
   formatOffsetIso,
+  haversineKm,
   PRESET_LOCATIONS,
 } from '../server/services/airQualityService';
 import {
   buildDeterministicPlanner,
   buildDeterministicRecommendation,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_OPENAI_MODEL,
+  generateChatReply,
+  generateRecommendation,
+  getAiProviderStatus,
+  getConfiguredAiModels,
   parseLlmJson,
+  redactSecrets,
+  resetAiServiceState,
+  setAiResilienceHooksForTests,
 } from '../server/services/aiService';
 import { createRateLimiter } from '../server/rateLimit';
 import {
@@ -324,4 +335,645 @@ describe('AERIS Core Intelligence & Validation', () => {
     );
     expect(validateBoundsQuery({ north: 28, south: 29, east: 78, west: 77 }).valid).toBe(false);
   });
+
+  it('computes accurate great-circle distances with haversineKm', () => {
+    expect(haversineKm(28.6139, 77.209, 28.6139, 77.209)).toBeCloseTo(0, 4);
+    // ~1 degree latitude is ~111.2 km
+    expect(haversineKm(28.0, 77.0, 29.0, 77.0)).toBeGreaterThan(110);
+    expect(haversineKm(28.0, 77.0, 29.0, 77.0)).toBeLessThan(112);
+    // Sanganer Tehsil to New Delhi is > 200 km
+    const sanganerToDelhi = haversineKm(26.819, 75.788, 28.6139, 77.209);
+    expect(sanganerToDelhi).toBeGreaterThan(200);
+    expect(sanganerToDelhi).toBeLessThan(260);
+  });
+
+  it('fuses WAQI measured station only within 50 km and fuses OpenAQ µg/m³ measurements', async () => {
+    const prevFetch = globalThis.fetch;
+    const prevWaqi = process.env.WAQI_API_TOKEN;
+    const prevWaqiLegacy = process.env.WAQI_API_KEY;
+    const prevOpenAq = process.env.OPENAQ_API_KEY;
+    process.env.WAQI_API_TOKEN = 'test-waqi-token';
+    process.env.OPENAQ_API_KEY = 'test-openaq-key';
+
+    const openMeteoAqPayload = {
+      timezone: 'Asia/Kolkata',
+      utc_offset_seconds: 19800,
+      current: {
+        time: '2026-11-28T14:00',
+        us_aqi: 92,
+        european_aqi: 45,
+        pm10: 78.0,
+        pm2_5: 34.0,
+        carbon_monoxide: 520,
+        nitrogen_dioxide: 22.0,
+        sulphur_dioxide: 9.0,
+        ozone: 48.0,
+      },
+      hourly: {
+        time: ['2026-11-28T13:00', '2026-11-28T14:00', '2026-11-28T15:00'],
+        us_aqi: [95, 92, 88],
+        pm_2_5: [36, 34, 31],
+        pm2_5: [36, 34, 31],
+        pm10: [80, 78, 74],
+      },
+    };
+    const openMeteoWxPayload = {
+      utc_offset_seconds: 19800,
+      current: {
+        time: '2026-11-28T14:00',
+        temperature_2m: 22.5,
+        relative_humidity_2m: 48,
+        precipitation: 0,
+        surface_pressure: 1014,
+        wind_speed_10m: 9.5,
+        wind_direction_10m: 290,
+      },
+      hourly: { wind_speed_10m: [8, 9.5, 11] },
+    };
+
+    try {
+      // 1) Station within 50 km -> measured fusion + OpenAQ pollutant fusion
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('air-quality-api.open-meteo.com')) {
+          return new Response(JSON.stringify(openMeteoAqPayload), { status: 200 });
+        }
+        if (url.includes('api.open-meteo.com')) {
+          return new Response(JSON.stringify(openMeteoWxPayload), { status: 200 });
+        }
+        if (url.includes('api.waqi.info')) {
+          return new Response(
+            JSON.stringify({
+              status: 'ok',
+              data: {
+                idx: 2553,
+                aqi: 184,
+                city: {
+                  name: 'Mandir Marg, Delhi',
+                  geo: [28.6364, 77.201], // ~2.6 km from New Delhi preset
+                  url: 'https://aqicn.org/city/delhi/mandir-marg/',
+                },
+                time: { iso: '2026-11-28T14:00:00+05:30' },
+                iaqi: { pm25: { v: 184 }, no2: { v: 36 } },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('api.openaq.org')) {
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  id: 777,
+                  name: 'Connaught Place CPCB',
+                  coordinates: { latitude: 28.628, longitude: 77.218 }, // ~1.8 km
+                  sensors: [
+                    { parameter: { name: 'pm25', units: 'µg/m³' }, latest: { value: 94.5 } },
+                    { parameter: { name: 'no2', units: 'µg/m³' }, latest: { value: 41.2 } },
+                  ],
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const nearSnap = await fetchAirQualitySnapshot(PRESET_LOCATIONS[0]);
+      expect(nearSnap.primaryProvenance).toBe('measured');
+      expect(nearSnap.airQuality.usAqi).toBe(184);
+      expect(nearSnap.airQuality.category).toBe('Unhealthy');
+      expect(nearSnap.source).toContain('WAQI Ground Station (Mandir Marg, Delhi');
+      expect(nearSnap.source).toContain('+ Open-Meteo CAMS Forecast');
+      expect(nearSnap.measuredStation).toBeDefined();
+      expect(nearSnap.measuredStation!.distanceKm).toBeLessThanOrEqual(50);
+      expect(nearSnap.measuredStation!.pollutants[0].unit).toBe('US AQI sub-index');
+      expect(nearSnap.stationSearchNote).toBeUndefined();
+      expect(nearSnap.airQuality.pm25).toEqual({
+        value: 94.5,
+        unit: 'µg/m³',
+        provenance: 'measured',
+      });
+      expect(nearSnap.airQuality.no2).toEqual({
+        value: 41.2,
+        unit: 'µg/m³',
+        provenance: 'measured',
+      });
+      expect(nearSnap.airQuality.o3.provenance).toBe('modeled');
+
+      // 2) Station > 50 km away (e.g. Sanganer Tehsil getting a Delhi station ~242 km away)
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('air-quality-api.open-meteo.com')) {
+          return new Response(JSON.stringify(openMeteoAqPayload), { status: 200 });
+        }
+        if (url.includes('api.open-meteo.com')) {
+          return new Response(JSON.stringify(openMeteoWxPayload), { status: 200 });
+        }
+        if (url.includes('api.waqi.info')) {
+          return new Response(
+            JSON.stringify({
+              status: 'ok',
+              data: {
+                idx: 2553,
+                aqi: 260,
+                city: { name: 'Delhi Far Station', geo: [28.6139, 77.209] },
+                time: { iso: '2026-11-28T14:00:00+05:30' },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      }) as typeof fetch;
+
+      const farSnap = await fetchAirQualitySnapshot({
+        name: 'Sanganer Tehsil',
+        region: 'Rajasthan',
+        country: 'India',
+        latitude: 26.819,
+        longitude: 75.788,
+        timezone: 'Asia/Kolkata',
+      });
+      expect(farSnap.primaryProvenance).toBe('modeled');
+      expect(farSnap.airQuality.usAqi).toBe(92);
+      expect(farSnap.measuredStation).toBeUndefined();
+      expect(farSnap.stationSearchNote).toContain('>50 km');
+      expect(farSnap.stationSearchNote).toContain('Open-Meteo CAMS regional model');
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevWaqi !== undefined) process.env.WAQI_API_TOKEN = prevWaqi;
+      else delete process.env.WAQI_API_TOKEN;
+      if (prevWaqiLegacy !== undefined) process.env.WAQI_API_KEY = prevWaqiLegacy;
+      else delete process.env.WAQI_API_KEY;
+      if (prevOpenAq !== undefined) process.env.OPENAQ_API_KEY = prevOpenAq;
+      else delete process.env.OPENAQ_API_KEY;
+    }
+  });
+
+  it('answers asthma/respiratory and pollutant/budget queries cleanly in deterministic chat fallback', async () => {
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+
+    try {
+      const sample = buildSampleSnapshot(PRESET_LOCATIONS[0], 'Test');
+      const ctx = buildStructuredAIContext(sample, DEFAULT_FAMILY_CONTEXT);
+
+      const asthmaReply = await generateChatReply(
+        ctx,
+        'I have asthma, how should I protect my lungs today?',
+        []
+      );
+      expect(asthmaReply.structured?.generatedBy).toBe('deterministic_fallback');
+      expect(asthmaReply.content).not.toContain('**');
+      expect(asthmaReply.content.toLowerCase()).toContain('not medical advice');
+      expect(asthmaReply.content.toLowerCase()).toContain('inhaler');
+      expect(asthmaReply.content.toLowerCase()).toContain('n95');
+      expect(asthmaReply.content.toLowerCase()).toContain('hepa');
+
+      const no2Reply = await generateChatReply(ctx, 'What does NO2 mean for my commute?', []);
+      expect(no2Reply.content).not.toContain('**');
+      expect(no2Reply.content).toContain('54.2 µg/m³');
+
+      const lowBudgetCtx = buildStructuredAIContext(sample, {
+        ...DEFAULT_FAMILY_CONTEXT,
+        budgetConstraint: 'low',
+      });
+      const budgetReply = await generateChatReply(
+        lowBudgetCtx,
+        'What air purifier option fits a low budget?',
+        []
+      );
+      expect(budgetReply.content).not.toContain('**');
+      expect(budgetReply.content.toLowerCase()).toContain('corsi-rosenthal');
+    } finally {
+      if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+      if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    }
+  });
+});
+
+describe('AERIS AI Provider Modernization & Resilience', () => {
+  function withCleanAiEnv(fn: () => Promise<void> | void) {
+    return async () => {
+      const savedEnv = {
+        GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+        OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+        GEMINI_MODEL: process.env.GEMINI_MODEL,
+        OPENAI_MODEL: process.env.OPENAI_MODEL,
+        AI_PRIMARY_PROVIDER: process.env.AI_PRIMARY_PROVIDER,
+      };
+      const prevFetch = globalThis.fetch;
+      resetAiServiceState();
+      delete process.env.GEMINI_MODEL;
+      delete process.env.OPENAI_MODEL;
+      delete process.env.AI_PRIMARY_PROVIDER;
+      try {
+        await fn();
+      } finally {
+        globalThis.fetch = prevFetch;
+        resetAiServiceState();
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v !== undefined) process.env[k] = v;
+          else delete process.env[k];
+        }
+      }
+    };
+  }
+
+  function makeSampleContext(aqiOverride = 135) {
+    const sample = buildSampleSnapshot(PRESET_LOCATIONS[0], 'Test');
+    sample.airQuality.usAqi = aqiOverride;
+    return buildStructuredAIContext(sample, DEFAULT_FAMILY_CONTEXT);
+  }
+
+  const validRecJson = JSON.stringify({
+    title: 'Limit Peak Outdoor Exposure',
+    recommendation: 'Run HEPA filtration indoors and use N95 masks outdoors.',
+    reasoning: 'US AQI is elevated for sensitive groups.',
+    confidenceOrUncertainty: 'Modeled regional values may vary near traffic.',
+    relevantDataReferences: ['US AQI: 135'],
+    alternativeAction: 'Move exercise indoors.',
+    assumptions: ['Indoor sensor absent'],
+  });
+
+  it(
+    'defaults to modernized Gemini and OpenAI models and redacts secrets',
+    withCleanAiEnv(() => {
+      expect(DEFAULT_GEMINI_MODEL).toBe('gemini-4-hydrogen');
+      expect(DEFAULT_OPENAI_MODEL).toBe('gpt-6-luna');
+      expect(getConfiguredAiModels()).toEqual({
+        gemini: 'gemini-4-hydrogen',
+        openai: 'gpt-6-luna',
+      });
+
+      process.env.GEMINI_API_KEY = 'secret-gemini-test-key-12345';
+      process.env.OPENAI_API_KEY = 'sk-secret-openai-test-key-67890';
+      const sanitized = redactSecrets(
+        'Failed https://example.com?key=secret-gemini-test-key-12345 with Bearer sk-secret-openai-test-key-67890'
+      );
+      expect(sanitized).not.toContain('secret-gemini-test-key-12345');
+      expect(sanitized).not.toContain('sk-secret-openai-test-key-67890');
+    })
+  );
+
+  it(
+    'completes successful Gemini requests using header auth and modern model',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-test-key-abc123';
+      delete process.env.OPENAI_API_KEY;
+
+      let capturedUrl = '';
+      let capturedHeaders: Record<string, string> = {};
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
+        capturedHeaders = (init?.headers as Record<string, string>) || {};
+        return new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: validRecJson }] } }],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext());
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gemini-4-hydrogen');
+      expect(capturedUrl).toContain('/models/gemini-4-hydrogen:generateContent');
+      expect(capturedUrl).not.toContain('gem-test-key-abc123');
+      expect(capturedHeaders['x-goog-api-key']).toBe('gem-test-key-abc123');
+    })
+  );
+
+  it(
+    'completes successful OpenAI requests using gpt-6-luna and max_completion_tokens',
+    withCleanAiEnv(async () => {
+      delete process.env.GEMINI_API_KEY;
+      process.env.OPENAI_API_KEY = 'openai-test-key-xyz789';
+
+      let capturedBody: Record<string, unknown> = {};
+      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        capturedBody = JSON.parse(String(init?.body || '{}'));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: validRecJson } }],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext());
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gpt-6-luna');
+      expect(capturedBody.model).toBe('gpt-6-luna');
+      expect(typeof capturedBody.max_completion_tokens).toBe('number');
+      expect(capturedBody.max_tokens).toBeUndefined();
+    })
+  );
+
+  it(
+    'handles Gemini HTTP 429 rate limits by respecting Retry-After and recovering',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-test-key-rate';
+      delete process.env.OPENAI_API_KEY;
+
+      const sleepCalls: number[] = [];
+      setAiResilienceHooksForTests({
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        random: () => 0.5,
+      });
+
+      let calls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response('Rate limited', {
+            status: 429,
+            headers: { 'Retry-After': '2' },
+          });
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: validRecJson }] } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext());
+      expect(calls).toBe(2);
+      expect(sleepCalls).toHaveLength(1);
+      expect(sleepCalls[0]).toBeGreaterThanOrEqual(2000);
+      expect(sleepCalls[0]).toBeLessThanOrEqual(2150);
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gemini-4-hydrogen');
+    })
+  );
+
+  it(
+    'handles OpenAI HTTP 429 rate limits with backoff and jitter then succeeds',
+    withCleanAiEnv(async () => {
+      delete process.env.GEMINI_API_KEY;
+      process.env.OPENAI_API_KEY = 'openai-test-key-rate';
+
+      const sleepCalls: number[] = [];
+      setAiResilienceHooksForTests({
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+        random: () => 0.4,
+      });
+
+      let calls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: { code: 'rate_limit_exceeded' } }), {
+            status: 429,
+          });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: validRecJson } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext());
+      expect(calls).toBe(2);
+      expect(sleepCalls).toHaveLength(1);
+      expect(sleepCalls[0]).toBeGreaterThan(0);
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gpt-6-luna');
+    })
+  );
+
+  it(
+    'falls back from primary Gemini to OpenAI once when Gemini exhausts retries or quota',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-test-key-fallback';
+      process.env.OPENAI_API_KEY = 'openai-test-key-fallback';
+
+      setAiResilienceHooksForTests({
+        sleep: async () => undefined,
+        random: () => 0.5,
+      });
+
+      const urls: string[] = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.includes('generativelanguage.googleapis.com')) {
+          return new Response(JSON.stringify({ error: { status: 'UNAVAILABLE' } }), { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: validRecJson } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext());
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gpt-6-luna');
+      // 3 Gemini attempts (initial + 2 retries), 1 OpenAI fallback attempt
+      expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(3);
+      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(1);
+    })
+  );
+
+  it(
+    'handles retry exhaustion and both providers unavailable cleanly with deterministic fallback',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-test-key-both-down';
+      process.env.OPENAI_API_KEY = 'openai-test-key-both-down';
+
+      setAiResilienceHooksForTests({
+        sleep: async () => undefined,
+        random: () => 0.5,
+      });
+
+      const urls: string[] = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        urls.push(String(input));
+        return new Response('Rate limit exceeded', { status: 429 });
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext(165));
+      expect(out.generatedBy).toBe('deterministic_fallback');
+      expect(out.recommendation).toBeTruthy();
+      expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(3);
+      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(3);
+    })
+  );
+
+  it(
+    'does not retry permanent 401 auth errors or quota exhaustion and opens cooldown circuit with recovery',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-secret-auth-err';
+      process.env.OPENAI_API_KEY = 'openai-secret-quota-err';
+
+      let fakeNow = 1_000_000;
+      setAiResilienceHooksForTests({
+        now: () => fakeNow,
+        sleep: async () => undefined,
+      });
+
+      const calls: string[] = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        calls.push(url);
+        if (url.includes('googleapis')) {
+          if (fakeNow < 1_300_000) {
+            return new Response(JSON.stringify({ error: { message: 'Invalid API key' } }), {
+              status: 401,
+            });
+          }
+          return new Response(
+            JSON.stringify({ candidates: [{ content: { parts: [{ text: validRecJson }] } }] }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            error: {
+              type: 'insufficient_quota',
+              code: 'credit_balance_exhausted',
+            },
+          }),
+          { status: 429 }
+        );
+      }) as typeof fetch;
+
+      // Call 1: 401 on Gemini (1 attempt, no retries) -> immediate fallback to OpenAI 429 credit_balance_exhausted (1 attempt, no retries)
+      const first = await generateRecommendation(makeSampleContext(140));
+      expect(first.generatedBy).toBe('deterministic_fallback');
+      expect(calls).toHaveLength(2);
+
+      // Circuit should now be in cooldown for both providers -> Call 2 skips upstream completely
+      const second = await generateRecommendation(makeSampleContext(141));
+      expect(second.generatedBy).toBe('deterministic_fallback');
+      expect(calls).toHaveLength(2);
+      const degradedStatus = getAiProviderStatus();
+      expect(degradedStatus.providers.gemini.status).toBe('degraded_cooldown');
+      expect(degradedStatus.providers.openai.status).toBe('degraded_cooldown');
+
+      // Advance clock past cooldown -> half-open automatic recovery on Gemini succeeds
+      fakeNow += 300_000;
+      const recovered = await generateRecommendation(makeSampleContext(142));
+      expect(recovered.generatedBy).toBe('llm');
+      expect(recovered.modelName).toBe('gemini-4-hydrogen');
+      expect(getAiProviderStatus().providers.gemini.status).toBe('healthy');
+    })
+  );
+
+  it(
+    'deduplicates concurrent duplicate requests and invalidates cache when context changes materially',
+    withCleanAiEnv(async () => {
+      process.env.GEMINI_API_KEY = 'gem-test-dedupe';
+      delete process.env.OPENAI_API_KEY;
+
+      let upstreamCalls = 0;
+      globalThis.fetch = vi.fn(async () => {
+        upstreamCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        answer: 'Keep HEPA active indoors.',
+                        title: 'Indoor Clean Air',
+                        recommendation: 'Keep HEPA active indoors.',
+                        reasoning: 'AQI is elevated.',
+                        confidenceOrUncertainty: 'Modeled baseline.',
+                        relevantDataReferences: ['US AQI: 135'],
+                        alternativeAction: 'Wear N95 outdoors.',
+                        assumptions: ['Closed windows'],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const ctx1 = makeSampleContext(135);
+      // Concurrent identical recommendation calls -> 1 upstream call
+      const [r1, r2] = await Promise.all([
+        generateRecommendation(ctx1),
+        generateRecommendation(ctx1),
+      ]);
+      expect(r1.generatedBy).toBe('llm');
+      expect(r2.generatedBy).toBe('llm');
+      expect(upstreamCalls).toBe(1);
+
+      // Repeated identical recommendation -> cache hit (still 1 upstream call)
+      const r3 = await generateRecommendation(ctx1);
+      expect(r3.generatedBy).toBe('llm');
+      expect(upstreamCalls).toBe(1);
+
+      // Material change in AQI (135 -> 185) -> bypasses cache (2 upstream calls)
+      const r4 = await generateRecommendation(makeSampleContext(185));
+      expect(r4.generatedBy).toBe('llm');
+      expect(upstreamCalls).toBe(2);
+
+      // Concurrent identical chat calls deduplicate, but sequential identical chats are not persistently cached
+      const [c1, c2] = await Promise.all([
+        generateChatReply(ctx1, 'Should I open windows?', []),
+        generateChatReply(ctx1, 'Should I open windows?', []),
+      ]);
+      expect(c1.structured?.generatedBy).toBe('llm');
+      expect(c2.structured?.generatedBy).toBe('llm');
+      expect(upstreamCalls).toBe(3);
+
+      const c3 = await generateChatReply(ctx1, 'Should I open windows?', []);
+      expect(c3.structured?.generatedBy).toBe('llm');
+      expect(upstreamCalls).toBe(4);
+    })
+  );
+
+  it(
+    'preserves AI_PRIMARY_PROVIDER=openai preference and falls back cleanly on timeout',
+    withCleanAiEnv(async () => {
+      process.env.AI_PRIMARY_PROVIDER = 'openai';
+      process.env.OPENAI_API_KEY = 'openai-pref-key';
+      process.env.GEMINI_API_KEY = 'gemini-fallback-key';
+
+      setAiResilienceHooksForTests({
+        sleep: async () => undefined,
+        random: () => 0.5,
+      });
+
+      const urls: string[] = [];
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        urls.push(url);
+        if (url.includes('api.openai.com')) {
+          const abortErr = new Error('The operation was aborted');
+          abortErr.name = 'AbortError';
+          throw abortErr;
+        }
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: validRecJson }] } }] }),
+          { status: 200 }
+        );
+      }) as typeof fetch;
+
+      const out = await generateRecommendation(makeSampleContext(150));
+      expect(out.generatedBy).toBe('llm');
+      expect(out.modelName).toBe('gemini-4-hydrogen');
+      expect(urls[0]).toContain('api.openai.com');
+      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(3);
+      expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(1);
+    })
+  );
 });

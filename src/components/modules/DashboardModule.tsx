@@ -1,4 +1,4 @@
-import { motion } from 'framer-motion';
+import { motion, useReducedMotion } from 'framer-motion';
 import {
   AlertTriangle,
   ArrowRight,
@@ -6,10 +6,13 @@ import {
   CloudFog,
   Database,
   Droplets,
+  ExternalLink,
   Info,
+  Map as MapIcon,
+  Radar,
+  Radio,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
   Thermometer,
   Wind,
 } from 'lucide-react';
@@ -25,7 +28,111 @@ import {
 } from 'recharts';
 import { useAeris } from '@/context/AerisContext';
 import { formatTimestamp, getAqiMeta, getProvenanceBadge, cn } from '@/lib/utils';
-import { Badge, Button, Card, CardContent, CardHeader, CardTitle } from '@/components/ui/primitives';
+import {
+  AERIS_SPRING,
+  AnimatedNumber,
+  HoverLift,
+  LivePulse,
+  StaggerItem,
+  StaggerSection,
+} from '@/components/ui/motion';
+import { Badge, Button, Surface } from '@/components/ui/primitives';
+
+function OrbitalAqiGauge({
+  aqi,
+  scaleLabel,
+  ringColor,
+  colorClass,
+}: {
+  aqi: number | null;
+  scaleLabel: string;
+  ringColor: string;
+  colorClass: string;
+}) {
+  const prefersReduced = useReducedMotion();
+  const radius = 64;
+  const circumference = 2 * Math.PI * radius;
+  const ratio =
+    aqi === null || Number.isNaN(aqi)
+      ? 0.08
+      : Math.min(1, Math.max(0.08, aqi / 300));
+  const dashOffset = circumference * (1 - ratio);
+
+  return (
+    <div
+      className="relative h-40 w-40 sm:h-44 sm:w-44 shrink-0 flex items-center justify-center"
+      aria-label={`US AQI Orbital Gauge: ${aqi ?? 'Unavailable'}`}
+    >
+      <svg
+        viewBox="0 0 160 160"
+        className="h-full w-full -rotate-90"
+        aria-hidden="true"
+      >
+        {/* Subtle rotating outer tick ring */}
+        <motion.circle
+          cx="80"
+          cy="80"
+          r="74"
+          fill="none"
+          stroke="#CBD5E1"
+          strokeWidth="1.5"
+          strokeDasharray="2 7"
+          animate={prefersReduced ? undefined : { rotate: 360 }}
+          transition={
+            prefersReduced
+              ? undefined
+              : { duration: 48, repeat: Infinity, ease: 'linear' }
+          }
+          style={{ transformOrigin: '80px 80px' }}
+        />
+
+        {/* Track circle */}
+        <circle
+          cx="80"
+          cy="80"
+          r={radius}
+          fill="none"
+          stroke="#E2EAF3"
+          strokeWidth="10"
+        />
+
+        {/* Spring-animated AQI severity arc */}
+        <motion.circle
+          cx="80"
+          cy="80"
+          r={radius}
+          fill="none"
+          stroke={ringColor}
+          strokeWidth="10"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          initial={
+            prefersReduced
+              ? { strokeDashoffset: dashOffset }
+              : { strokeDashoffset: circumference }
+          }
+          animate={{ strokeDashoffset: dashOffset }}
+          transition={prefersReduced ? { duration: 0 } : AERIS_SPRING}
+        />
+      </svg>
+
+      {/* Center Numeral */}
+      <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
+        <div
+          className={cn(
+            'font-[var(--font-display)] text-5xl sm:text-6xl font-extrabold tracking-tight leading-none tabular-nums',
+            colorClass
+          )}
+        >
+          <AnimatedNumber value={aqi} decimals={0} />
+        </div>
+        <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-[#64748B] mt-1.5">
+          {scaleLabel}
+        </span>
+      </div>
+    </div>
+  );
+}
 
 export function DashboardModule() {
   const {
@@ -37,336 +144,480 @@ export function DashboardModule() {
     loadingRecommendation,
     refreshRecommendation,
     setActiveModule,
+    formatTemperature,
+    formatWindSpeed,
+    getPrimaryAqiDisplay,
   } = useAeris();
+  const prefersReduced = useReducedMotion();
 
   if (loadingSnapshot && !snapshot) {
     return (
       <div className="space-y-6 animate-pulse">
-        <div className="h-44 rounded-2xl bg-slate-900/70 border border-slate-800" />
-        <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="h-28 rounded-2xl bg-slate-900/70 border border-slate-800" />
-          ))}
-        </div>
-        <div className="h-72 rounded-2xl bg-slate-900/70 border border-slate-800" />
+        <div className="h-52 rounded-2xl bg-[#E2EAF3] border border-[#D3DCE8]" />
+        <div className="h-44 rounded-2xl bg-[#E2EAF3] border border-[#D3DCE8]" />
+        <div className="h-72 rounded-2xl bg-[#E2EAF3] border border-[#D3DCE8]" />
       </div>
     );
   }
 
   if (snapshotError && !snapshot) {
     return (
-      <Card className="p-8 text-center max-w-xl mx-auto mt-10">
-        <AlertTriangle className="h-10 w-10 text-amber-400 mx-auto mb-3" />
-        <h2 className="font-[var(--font-display)] text-lg font-semibold text-slate-100">
-          Unable to Load Air Quality Telemetry
+      <Surface variant="elevated" className="p-8 text-center max-w-xl mx-auto mt-12">
+        <AlertTriangle className="h-10 w-10 text-[#D97706] mx-auto mb-3" />
+        <h2 className="font-[var(--font-display)] text-xl font-bold text-[#0E1726]">
+          Telemetry Stream Interrupted
         </h2>
-        <p className="text-sm text-slate-400 mt-2 mb-5">{snapshotError}</p>
+        <p className="text-sm text-[#334155] mt-2 mb-5">{snapshotError}</p>
         <Button onClick={() => void refreshSnapshot()}>
           <RefreshCw className="h-4 w-4" />
-          Retry Connection
+          Reconnect Telemetry
         </Button>
-      </Card>
+      </Surface>
     );
   }
 
   if (!snapshot) return null;
 
   const { airQuality, weather, hourlyTrend } = snapshot;
+  const primaryAqi = getPrimaryAqiDisplay(airQuality);
   const aqiMeta = getAqiMeta(airQuality.usAqi);
   const primaryProv = getProvenanceBadge(snapshot.primaryProvenance);
 
   const pollutantCards = [
-    { label: 'PM2.5', reading: airQuality.pm25, desc: 'Fine inhalable particles' },
-    { label: 'PM10', reading: airQuality.pm10, desc: 'Coarse particulate matter' },
-    { label: 'NO₂', reading: airQuality.no2, desc: 'Traffic & combustion gas' },
-    { label: 'O₃', reading: airQuality.o3, desc: 'Ground-level ozone' },
-    { label: 'SO₂', reading: airQuality.so2, desc: 'Sulfur dioxide' },
-    { label: 'CO', reading: airQuality.co, desc: 'Carbon monoxide' },
+    { label: 'PM2.5', reading: airQuality.pm25, desc: 'Fine particles (<2.5 µm)', accent: '#0284C7' },
+    { label: 'PM10', reading: airQuality.pm10, desc: 'Coarse particles (<10 µm)', accent: '#10B981' },
+    { label: 'NO₂', reading: airQuality.no2, desc: 'Traffic & combustion', accent: '#F97316' },
+    { label: 'O₃', reading: airQuality.o3, desc: 'Ground-level ozone', accent: '#1D4ED8' },
+    { label: 'SO₂', reading: airQuality.so2, desc: 'Sulfur dioxide', accent: '#D97706' },
+    { label: 'CO', reading: airQuality.co, desc: 'Carbon monoxide', accent: '#E11D48' },
   ];
 
-  // Find transition index between past/modeled and forecast for chart reference
   const firstForecastLabel = hourlyTrend.find((p) => p.provenance === 'forecast')?.label;
+  const windSpeed = weather.windSpeedKmh;
 
   return (
-    <motion.div
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.25 }}
-      className="space-y-6"
-    >
-      {/* Fallback Warning Banner if Sample Data */}
+    <StaggerSection className="space-y-6">
+      {/* Fallback Warning Banner */}
       {snapshot.isFallbackSample && (
-        <div className="rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 flex items-start gap-3">
-          <AlertTriangle className="h-5 w-5 text-amber-300 shrink-0 mt-0.5" />
-          <div className="text-xs sm:text-sm text-amber-200/90">
-            <span className="font-semibold">Sample Fallback Active:</span> Live external API was
-            unreachable ({snapshot.fallbackReason || 'network error'}). Displaying clearly labeled
-            illustrative winter smog data—do not treat these numbers as live local measurements.
+        <StaggerItem>
+          <div className="rounded-2xl border border-[#F59E0B]/45 bg-[#FEF3C7] px-4 py-3 flex items-start gap-3">
+            <AlertTriangle className="h-5 w-5 text-[#D97706] shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm text-[#92400E]">
+              <span className="font-semibold">Sample Fallback Active:</span> Live external API was
+              unreachable ({snapshot.fallbackReason || 'network error'}). Displaying clearly labeled
+              illustrative winter smog data—do not treat these figures as live local measurements.
+            </div>
           </div>
-        </div>
+        </StaggerItem>
       )}
 
-      {/* Hero Row: Primary AQI + Atmospheric Weather Context */}
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-        <Card className="lg:col-span-2 relative overflow-hidden">
-          <div
-            className="absolute -right-16 -top-16 h-56 w-56 rounded-full blur-3xl opacity-20 pointer-events-none"
-            style={{ backgroundColor: aqiMeta.ringColor }}
-          />
-          <CardContent className="pt-6 pb-6">
-            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge className={primaryProv.className}>{primaryProv.label}</Badge>
-                <span className="text-xs text-slate-400 flex items-center gap-1.5">
-                  <Database className="h-3.5 w-3.5 text-slate-500" />
-                  {snapshot.source}
-                </span>
-              </div>
-              <span
-                className="text-xs font-mono text-slate-400 flex items-center gap-1.5"
-                title={`Fetched at ${formatTimestamp(snapshot.fetchedAt, snapshot.location.timezone)}`}
-              >
-                <Clock className="h-3.5 w-3.5 text-teal-400" />
-                {formatTimestamp(snapshot.timestamp, snapshot.location.timezone)}
+      {/* Kinetic Atmospheric Hero with Orbital AQI Gauge */}
+      <StaggerItem>
+        <Surface variant="elevated" className="p-6 sm:p-7">
+          <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#E2EAF3]">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <LivePulse color={aqiMeta.ringColor} />
+              <Badge className={primaryProv.className}>{primaryProv.label}</Badge>
+              <span className="text-xs text-[#334155] flex items-center gap-1.5">
+                <Database className="h-3.5 w-3.5 text-[#0284C7]" />
+                {snapshot.source}
               </span>
             </div>
+            <span
+              className="text-xs font-mono text-[#334155] flex items-center gap-1.5 tabular-nums"
+              title={`Fetched at ${formatTimestamp(snapshot.fetchedAt, snapshot.location.timezone)}`}
+            >
+              <Clock className="h-3.5 w-3.5 text-[#0284C7]" />
+              {formatTimestamp(snapshot.timestamp, snapshot.location.timezone)}
+            </span>
+          </div>
 
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
-              <div>
-                <div className="text-xs uppercase tracking-wider text-slate-400 font-medium">
-                  {snapshot.location.name}, {snapshot.location.country} • US AQI
+          <div className="pt-6 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
+            {/* Orbital Gauge & Primary Guidance */}
+            <div className="lg:col-span-7 flex flex-col sm:flex-row items-start sm:items-center gap-6">
+              <OrbitalAqiGauge
+                aqi={primaryAqi.value}
+                scaleLabel={primaryAqi.label}
+                ringColor={aqiMeta.ringColor}
+                colorClass={aqiMeta.colorClass}
+              />
+
+              <div className="space-y-3">
+                <div className="font-mono text-[11px] font-semibold uppercase tracking-[0.14em] text-[#0284C7]">
+                  {snapshot.location.name}, {snapshot.location.country} — Live Index
                 </div>
-                <div className="flex items-baseline gap-4 mt-2">
+
+                <div className="flex flex-wrap items-center gap-2.5">
                   <span
                     className={cn(
-                      'font-[var(--font-display)] text-5xl sm:text-6xl font-bold tracking-tight',
-                      aqiMeta.colorClass
+                      'inline-flex items-center px-3 py-1 rounded-full font-mono text-[11px] font-semibold uppercase tracking-[0.06em] border',
+                      aqiMeta.badgeClass
                     )}
                   >
-                    {airQuality.usAqi ?? '—'}
+                    {airQuality.category}
                   </span>
-                  <div className="space-y-1">
-                    <span
-                      className={cn(
-                        'inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold border',
-                        aqiMeta.badgeClass
-                      )}
-                    >
-                      {airQuality.category}
+                  {airQuality.europeanAqi !== null && (
+                    <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-[#F7FAFD] border border-[#D3DCE8] text-xs font-mono font-medium text-[#334155] tabular-nums">
+                      EU AQI {airQuality.europeanAqi}
                     </span>
-                    {airQuality.europeanAqi !== null && (
-                      <div className="text-xs text-slate-400 font-mono">
-                        EU AQI: {airQuality.europeanAqi}
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
-                <p className="text-sm text-slate-300 mt-3 max-w-xl">{aqiMeta.guidanceTier}</p>
+
+                <p className="text-base font-semibold text-[#0E1726] max-w-md leading-snug">
+                  {aqiMeta.guidanceTier}
+                </p>
+
                 <p
-                  className="text-[11px] text-slate-400 mt-2 max-w-xl flex items-start gap-1.5"
+                  className="text-xs text-[#64748B] max-w-md flex items-start gap-1.5"
                   aria-label="AQI and particulate averaging period note"
                 >
-                  <Info className="h-3.5 w-3.5 text-teal-400 shrink-0 mt-0.5" />
+                  <Info className="h-3.5 w-3.5 text-[#0284C7] shrink-0 mt-0.5" />
                   <span>
                     US AQI reflects the provider’s 24-hour / NowCast index, whereas PM2.5 and PM10
                     show current 1-hour modeled concentrations (µg/m³).
                   </span>
                 </p>
               </div>
+            </div>
 
-              <div className="grid grid-cols-2 gap-3 sm:min-w-[220px]">
-                <div className="rounded-xl bg-slate-900/80 border border-slate-800/80 p-3">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400">PM2.5</div>
-                  <div className="font-mono text-lg font-semibold text-slate-100 mt-0.5">
-                    {airQuality.pm25.value !== null ? airQuality.pm25.value.toFixed(1) : '—'}
-                    <span className="text-xs text-slate-400 ml-1">µg/m³</span>
+            {/* Integrated Fine Particulate & Dispersion Strip */}
+            <div className="lg:col-span-5 lg:border-l lg:border-[#E2EAF3] lg:pl-7 space-y-4">
+              <div className="grid grid-cols-2 gap-3">
+                <HoverLift>
+                  <div className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#64748B]">
+                        PM2.5
+                      </span>
+                      <span className="h-2 w-2 rounded-full bg-[#0284C7]" aria-hidden="true" />
+                    </div>
+                    <div className="font-[var(--font-display)] text-3xl font-bold text-[#0E1726] mt-1 tabular-nums">
+                      <AnimatedNumber value={airQuality.pm25.value} decimals={1} />
+                      <span className="font-mono text-xs font-normal text-[#64748B] ml-1">
+                        µg/m³
+                      </span>
+                    </div>
                   </div>
-                </div>
-                <div className="rounded-xl bg-slate-900/80 border border-slate-800/80 p-3">
-                  <div className="text-[11px] uppercase tracking-wider text-slate-400">PM10</div>
-                  <div className="font-mono text-lg font-semibold text-slate-100 mt-0.5">
-                    {airQuality.pm10.value !== null ? airQuality.pm10.value.toFixed(1) : '—'}
-                    <span className="text-xs text-slate-400 ml-1">µg/m³</span>
+                </HoverLift>
+
+                <HoverLift>
+                  <div className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] p-3.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-[#64748B]">
+                        PM10
+                      </span>
+                      <span className="h-2 w-2 rounded-full bg-[#10B981]" aria-hidden="true" />
+                    </div>
+                    <div className="font-[var(--font-display)] text-3xl font-bold text-[#0E1726] mt-1 tabular-nums">
+                      <AnimatedNumber value={airQuality.pm10.value} decimals={1} />
+                      <span className="font-mono text-xs font-normal text-[#64748B] ml-1">
+                        µg/m³
+                      </span>
+                    </div>
                   </div>
-                </div>
+                </HoverLift>
               </div>
-            </div>
-          </CardContent>
-        </Card>
 
-        {/* Weather & Dispersion Card */}
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between pb-2">
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <CloudFog className="h-4 w-4 text-teal-400" />
-              Dispersion & Weather
-            </CardTitle>
-            <Badge className={getProvenanceBadge(weather.provenance).className}>
-              {getProvenanceBadge(weather.provenance).label}
-            </Badge>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="grid grid-cols-3 gap-2 pt-1">
-              <div className="rounded-xl bg-slate-900/70 border border-slate-800/70 p-2.5">
-                <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                  <Thermometer className="h-3 w-3 text-teal-400" />
-                  Temp
+              <div className="pt-3 border-t border-[#E2EAF3] space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono text-[11px] font-semibold uppercase tracking-[0.08em] text-[#334155] flex items-center gap-1.5">
+                    <CloudFog className="h-3.5 w-3.5 text-[#0284C7]" />
+                    Boundary Dispersion
+                  </span>
+                  <Badge className={getProvenanceBadge(weather.provenance).className}>
+                    {getProvenanceBadge(weather.provenance).label}
+                  </Badge>
                 </div>
-                <div className="font-mono text-sm font-semibold mt-1">
-                  {weather.temperatureC !== null ? `${weather.temperatureC.toFixed(1)}°C` : '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-slate-900/70 border border-slate-800/70 p-2.5">
-                <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                  <Droplets className="h-3 w-3 text-sky-400" />
-                  RH
-                </div>
-                <div className="font-mono text-sm font-semibold mt-1">
-                  {weather.humidityPct !== null ? `${Math.round(weather.humidityPct)}%` : '—'}
-                </div>
-              </div>
-              <div className="rounded-xl bg-slate-900/70 border border-slate-800/70 p-2.5">
-                <div className="flex items-center gap-1 text-[11px] text-slate-400">
-                  <Wind className="h-3 w-3 text-emerald-400" />
-                  Wind
-                </div>
-                <div className="font-mono text-sm font-semibold mt-1">
-                  {weather.windSpeedKmh !== null ? `${weather.windSpeedKmh.toFixed(1)} km/h` : '—'}
-                </div>
-              </div>
-            </div>
-            <p className="text-xs text-slate-300 leading-relaxed bg-slate-900/60 border border-slate-800/70 rounded-xl p-3">
-              {weather.boundaryLayerNote}
-            </p>
-          </CardContent>
-        </Card>
-      </div>
 
-      {/* Priority AI Recommendation Card */}
-      <Card className="border-teal-500/25 bg-gradient-to-br from-[#0D1623] via-[#0D1420] to-[#0A181B]">
-        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <div className="h-8 w-8 rounded-xl bg-teal-500/15 border border-teal-500/30 flex items-center justify-center">
-              <Sparkles className="h-4 w-4 text-teal-300" />
-            </div>
-            <div>
-              <CardTitle>Priority AI Recommendation</CardTitle>
-              <div className="text-xs text-slate-400">
-                {recommendation?.generatedBy === 'llm'
-                  ? `Grounded LLM (${recommendation.modelName})`
-                  : 'Grounded Public-Health Engine (Deterministic)'}
+                <div className="grid grid-cols-3 gap-2 text-xs">
+                  <HoverLift>
+                    <div className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] px-3 py-2.5 h-full">
+                      <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B] flex items-center gap-1">
+                        <Thermometer className="h-3 w-3 text-[#F97316]" />
+                        Temp
+                      </div>
+                      <div className="font-mono font-semibold text-[#0E1726] mt-1 tabular-nums">
+                        {formatTemperature(weather.temperatureC)}
+                      </div>
+                    </div>
+                  </HoverLift>
+
+                  <HoverLift>
+                    <div className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] px-3 py-2.5 h-full">
+                      <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B] flex items-center gap-1">
+                        <Droplets className="h-3 w-3 text-[#0284C7]" />
+                        Humidity
+                      </div>
+                      <div className="font-mono font-semibold text-[#0E1726] mt-1 tabular-nums">
+                        {weather.humidityPct !== null ? `${Math.round(weather.humidityPct)}%` : '—'}
+                      </div>
+                    </div>
+                  </HoverLift>
+
+                  <HoverLift>
+                    <div className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] px-3 py-2.5 h-full">
+                      <div className="font-mono text-[10px] uppercase tracking-[0.06em] text-[#64748B] flex items-center gap-1">
+                        <motion.span
+                          animate={
+                            !prefersReduced && windSpeed !== null && windSpeed > 0.5
+                              ? { x: [0, 2.5, 0] }
+                              : undefined
+                          }
+                          transition={{
+                            duration: Math.max(0.9, 3.2 - Math.min(2, (windSpeed ?? 5) / 15)),
+                            repeat: Infinity,
+                            ease: 'easeInOut',
+                          }}
+                          className="inline-flex"
+                        >
+                          <Wind className="h-3 w-3 text-[#10B981]" />
+                        </motion.span>
+                        Wind
+                      </div>
+                      <div className="font-mono font-semibold text-[#0E1726] mt-1 tabular-nums">
+                        {formatWindSpeed(windSpeed)}
+                      </div>
+                    </div>
+                  </HoverLift>
+                </div>
+
+                <p className="text-xs text-[#334155] leading-relaxed">{weather.boundaryLayerNote}</p>
               </div>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() => void refreshRecommendation()}
-              disabled={loadingRecommendation}
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', loadingRecommendation && 'animate-spin')} />
-              Re-evaluate
-            </Button>
-            <Button size="sm" onClick={() => setActiveModule('planner')}>
-              Open Daily Planner
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Button>
-          </div>
-        </CardHeader>
-        <CardContent>
-          {loadingRecommendation && !recommendation ? (
-            <div className="h-24 rounded-xl bg-slate-900/60 animate-pulse" />
-          ) : recommendation ? (
-            <div className="space-y-4">
-              <div>
-                <h4 className="font-[var(--font-display)] text-base font-semibold text-teal-200">
-                  {recommendation.title}
-                </h4>
-                <p className="text-sm text-slate-200 mt-1.5 leading-relaxed">
-                  {recommendation.recommendation}
-                </p>
-              </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                <div className="rounded-xl bg-slate-900/70 border border-slate-800/80 p-3.5 space-y-1.5">
-                  <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                    <Info className="h-3.5 w-3.5 text-teal-400" />
-                    Reasoning & Alternative
-                  </div>
-                  <p className="text-slate-300 leading-relaxed">{recommendation.reasoning}</p>
-                  <p className="text-teal-300/90 pt-1">
-                    <span className="font-semibold">Alternative:</span> {recommendation.alternativeAction}
-                  </p>
+          {snapshot.measuredStation ? (
+            <div className="mt-6 pt-5 border-t border-[#E2EAF3] space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Radio className="h-4 w-4 text-[#059669] shrink-0" />
+                  <span className="font-[var(--font-display)] font-bold text-sm text-[#0E1726]">
+                    {snapshot.measuredStation.name}
+                  </span>
+                  <Badge variant="mint">
+                    {snapshot.measuredStation.distanceKm.toFixed(1)} km away
+                  </Badge>
+                  <span className="font-mono text-[11px] text-[#64748B]">
+                    {snapshot.measuredStation.provider}
+                  </span>
                 </div>
 
-                <div className="rounded-xl bg-slate-900/70 border border-slate-800/80 p-3.5 space-y-1.5">
-                  <div className="font-semibold text-slate-200 flex items-center gap-1.5">
-                    <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
-                    Uncertainty & Assumptions
-                  </div>
-                  <p className="text-slate-300 leading-relaxed">
-                    {recommendation.confidenceOrUncertainty}
-                  </p>
-                  <ul className="list-disc list-inside text-slate-400 space-y-0.5 pt-1">
-                    {recommendation.assumptions.slice(0, 2).map((a, idx) => (
-                      <li key={idx}>{a}</li>
-                    ))}
-                  </ul>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-[#64748B] tabular-nums">
+                  {snapshot.measuredStation.timestamp && (
+                    <span>
+                      Obs:{' '}
+                      {formatTimestamp(
+                        snapshot.measuredStation.timestamp,
+                        snapshot.location.timezone
+                      )}
+                    </span>
+                  )}
+                  {snapshot.measuredStation.stationUrl && (
+                    <a
+                      href={snapshot.measuredStation.stationUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-sans font-semibold text-[#1D4ED8] hover:underline"
+                    >
+                      Station page
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  )}
                 </div>
               </div>
+
+              {snapshot.measuredStation.pollutants.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {snapshot.measuredStation.pollutants.map((sub) => (
+                    <div
+                      key={sub.parameter}
+                      className="rounded-xl bg-[#F7FAFD] border border-[#D3DCE8] px-3 py-1.5 flex items-baseline gap-2"
+                    >
+                      <span className="font-mono text-[11px] font-semibold text-[#334155]">
+                        {sub.label}
+                      </span>
+                      <span className="font-mono text-xs font-bold text-[#0E1726] tabular-nums">
+                        {sub.value}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#64748B]">{sub.unit}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ) : (
-            <p className="text-sm text-slate-400">No recommendation available yet.</p>
+            snapshot.stationSearchNote && (
+              <div className="mt-6 pt-4 border-t border-[#E2EAF3] flex items-start sm:items-center gap-2 text-xs text-[#334155]">
+                <Radio className="h-3.5 w-3.5 text-[#64748B] shrink-0 mt-0.5 sm:mt-0" />
+                <span>{snapshot.stationSearchNote}</span>
+              </div>
+            )
           )}
-        </CardContent>
-      </Card>
+        </Surface>
+      </StaggerItem>
 
-      {/* Hourly Trend Visualization */}
-      <Card>
-        <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-          <div>
-            <CardTitle>36-Hour Particulate & AQI Trajectory</CardTitle>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Combines recent {snapshot.isFallbackSample ? 'sample' : 'modeled'} hours with upcoming forecast hours
-            </p>
+      {/* Analytical Observatory Briefing */}
+      <StaggerItem>
+        <Surface variant="solid" className="p-6 border-l-4 border-l-[#1D4ED8]">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-[#E2EAF3]">
+            <div className="flex items-center gap-3">
+              <div className="h-10 w-10 rounded-xl bg-[#E0F2FE] border border-[#0EA5E9]/35 flex items-center justify-center shrink-0">
+                <Radar className="h-5 w-5 text-[#1D4ED8]" />
+              </div>
+              <div>
+                <h2 className="font-[var(--font-display)] text-lg font-bold tracking-tight text-[#0E1726]">
+                  Observatory Priority Briefing
+                </h2>
+                <div className="font-mono text-[11px] text-[#64748B]">
+                  {recommendation?.generatedBy === 'llm'
+                    ? `Synthesized via ${recommendation.modelName}`
+                    : 'Grounded Public-Health Synthesis (Deterministic)'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => void refreshRecommendation()}
+                disabled={loadingRecommendation}
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', loadingRecommendation && 'animate-spin')} />
+                Re-evaluate
+              </Button>
+              <Button variant="secondary" size="sm" onClick={() => setActiveModule('map')}>
+                <MapIcon className="h-3.5 w-3.5 text-[#0284C7]" />
+                Spatial Map
+              </Button>
+              <Button size="sm" onClick={() => setActiveModule('planner')}>
+                Daily Briefing
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-2 text-xs">
-            <Badge variant="mint">US AQI</Badge>
-            <Badge variant="outline">PM2.5 (µg/m³)</Badge>
+
+          <div className="pt-5">
+            {loadingRecommendation && !recommendation ? (
+              <div className="h-24 rounded-xl bg-[#E2EAF3] animate-pulse" />
+            ) : recommendation ? (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                <div className="lg:col-span-7 space-y-3">
+                  <h3 className="font-[var(--font-display)] text-xl font-bold text-[#0E1726]">
+                    {recommendation.title}
+                  </h3>
+                  <p className="text-sm text-[#334155] leading-relaxed">
+                    {recommendation.recommendation}
+                  </p>
+                  <div className="rounded-xl bg-[#DCFCE7] border border-[#10B981]/35 px-3.5 py-2.5 flex items-start gap-2 text-xs text-[#065F46]">
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0 mt-0.5 text-[#059669]" />
+                    <span>
+                      <strong className="font-semibold">Alternative:</strong>{' '}
+                      {recommendation.alternativeAction}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-5 lg:border-l lg:border-[#E2EAF3] lg:pl-6 space-y-3 text-xs">
+                  <div className="space-y-1">
+                    <div className="font-semibold text-[#0E1726] flex items-center gap-1.5">
+                      <Info className="h-3.5 w-3.5 text-[#0284C7]" />
+                      Evidence &amp; Context
+                    </div>
+                    <p className="text-[#334155] leading-relaxed">{recommendation.reasoning}</p>
+                  </div>
+
+                  <div className="space-y-1 pt-2.5 border-t border-[#E2EAF3]">
+                    <div className="font-semibold text-[#92400E] flex items-center gap-1.5">
+                      <ShieldAlert className="h-3.5 w-3.5 text-[#D97706]" />
+                      Uncertainty &amp; Assumptions
+                    </div>
+                    <p className="text-[#334155] leading-relaxed">
+                      {recommendation.confidenceOrUncertainty}
+                    </p>
+                    <ul className="list-disc list-inside text-[#64748B] space-y-0.5">
+                      {recommendation.assumptions.slice(0, 2).map((a, idx) => (
+                        <li key={idx}>{a}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-[#64748B]">No recommendation available yet.</p>
+            )}
           </div>
-        </CardHeader>
-        <CardContent>
+        </Surface>
+      </StaggerItem>
+
+      {/* 36-Hour Atmospheric Trajectory */}
+      <StaggerItem>
+        <Surface variant="solid" className="p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-5">
+            <div>
+              <h2 className="font-[var(--font-display)] text-lg font-bold tracking-tight text-[#0E1726]">
+                36-Hour Particulate &amp; AQI Trajectory
+              </h2>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Seamless transition from recent {snapshot.isFallbackSample ? 'sample' : 'modeled'} hours
+                into atmospheric forecast
+              </p>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <Badge variant="cyan">US AQI</Badge>
+              <Badge variant="mint">PM2.5 (µg/m³)</Badge>
+            </div>
+          </div>
+
           {hourlyTrend.length > 0 ? (
             <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={hourlyTrend} margin={{ top: 10, right: 12, left: -16, bottom: 0 }}>
+                <AreaChart data={hourlyTrend} margin={{ top: 12, right: 12, left: -18, bottom: 0 }}>
                   <defs>
-                    <linearGradient id="aqiGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#14b8a6" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#14b8a6" stopOpacity={0.0} />
-                    </linearGradient>
-                    <linearGradient id="pm25Grad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#34d399" stopOpacity={0.25} />
-                      <stop offset="95%" stopColor="#34d399" stopOpacity={0.0} />
-                    </linearGradient>
+                    <pattern
+                      id="aerisHatchAqi"
+                      patternUnits="userSpaceOnUse"
+                      width="6"
+                      height="6"
+                      patternTransform="rotate(45)"
+                    >
+                      <line
+                        x1="0"
+                        y1="0"
+                        x2="0"
+                        y2="6"
+                        stroke="#0284C7"
+                        strokeWidth="1.5"
+                        strokeOpacity="0.24"
+                      />
+                    </pattern>
+                    <pattern
+                      id="aerisDotsPm25"
+                      patternUnits="userSpaceOnUse"
+                      width="6"
+                      height="6"
+                    >
+                      <circle cx="2" cy="2" r="1.1" fill="#10B981" fillOpacity="0.32" />
+                    </pattern>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" />
+                  <CartesianGrid strokeDasharray="3 3" stroke="#E2EAF3" vertical={false} />
                   <XAxis
                     dataKey="label"
-                    stroke="#64748b"
+                    stroke="#64748B"
                     fontSize={11}
                     tickLine={false}
+                    axisLine={false}
                     interval="preserveStartEnd"
                   />
-                  <YAxis stroke="#64748b" fontSize={11} tickLine={false} />
+                  <YAxis stroke="#64748B" fontSize={11} tickLine={false} axisLine={false} />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#0B1220',
-                      borderColor: 'rgba(148,163,184,0.25)',
+                      backgroundColor: '#FFFFFF',
+                      border: '1px solid #D3DCE8',
                       borderRadius: '12px',
+                      boxShadow: '0 10px 25px rgba(14, 23, 38, 0.1)',
                       fontSize: '12px',
-                      color: '#f1f5f9',
+                      color: '#0E1726',
                     }}
                     formatter={(value, name) => [
                       value ?? 'N/A',
@@ -374,17 +625,17 @@ export function DashboardModule() {
                     ]}
                     labelFormatter={(label, payload) => {
                       const prov = payload?.[0]?.payload?.provenance as string | undefined;
-                      return `${label} (${prov ?? 'data'})`;
+                      return `${label} · ${prov ?? 'data'}`;
                     }}
                   />
                   {firstForecastLabel && (
                     <ReferenceLine
                       x={firstForecastLabel}
-                      stroke="#38bdf8"
+                      stroke="#F97316"
                       strokeDasharray="4 4"
                       label={{
                         value: 'Forecast →',
-                        fill: '#38bdf8',
+                        fill: '#EA580C',
                         fontSize: 11,
                         position: 'insideTopRight',
                       }}
@@ -393,53 +644,74 @@ export function DashboardModule() {
                   <Area
                     type="monotone"
                     dataKey="usAqi"
-                    stroke="#14b8a6"
-                    strokeWidth={2}
-                    fill="url(#aqiGrad)"
+                    stroke="#0284C7"
+                    strokeWidth={2.25}
+                    fill="url(#aerisHatchAqi)"
                     connectNulls
+                    isAnimationActive
                   />
                   <Area
                     type="monotone"
                     dataKey="pm25"
-                    stroke="#34d399"
-                    strokeWidth={1.75}
-                    fill="url(#pm25Grad)"
+                    stroke="#10B981"
+                    strokeWidth={2}
+                    fill="url(#aerisDotsPm25)"
                     connectNulls
+                    isAnimationActive
                   />
                 </AreaChart>
               </ResponsiveContainer>
             </div>
           ) : (
-            <div className="h-44 flex items-center justify-center text-sm text-slate-400">
+            <div className="h-44 flex items-center justify-center text-sm text-[#64748B]">
               Hourly trend data is not available for this location.
             </div>
           )}
-        </CardContent>
-      </Card>
+        </Surface>
+      </StaggerItem>
 
-      {/* Pollutant Breakdown Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        {pollutantCards.map((p) => {
-          const prov = getProvenanceBadge(p.reading.provenance);
-          return (
-            <Card key={p.label} className="p-4">
-              <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-slate-300">{p.label}</span>
-                <span className={cn('text-[10px] px-1.5 py-0.5 rounded border', prov.className)}>
-                  {prov.label}
-                </span>
-              </div>
-              <div className="font-mono text-xl font-bold text-slate-100">
-                {p.reading.value !== null ? p.reading.value.toFixed(1) : 'N/A'}
-              </div>
-              <div className="text-[11px] text-slate-500 mt-0.5">{p.reading.unit}</div>
-              <div className="text-[11px] text-slate-400 mt-2 truncate" title={p.desc}>
-                {p.desc}
-              </div>
-            </Card>
-          );
-        })}
-      </div>
-    </motion.div>
+      {/* Six-Pollutant Instrument Tiles */}
+      <StaggerItem>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          {pollutantCards.map((p) => {
+            const prov = getProvenanceBadge(p.reading.provenance);
+            return (
+              <HoverLift key={p.label}>
+                <Surface
+                  variant="solid"
+                  className="p-4 h-full hover:border-[#0284C7]/60 transition-colors"
+                >
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="flex items-center gap-1.5 font-mono text-xs font-bold text-[#0E1726]">
+                      <span
+                        className="h-2 w-2 rounded-full shrink-0"
+                        style={{ backgroundColor: p.accent }}
+                        aria-hidden="true"
+                      />
+                      {p.label}
+                    </span>
+                    <span
+                      className={cn(
+                        'font-mono text-[9px] font-semibold uppercase tracking-[0.06em] px-1.5 py-0.5 rounded-full border',
+                        prov.className
+                      )}
+                    >
+                      {prov.label}
+                    </span>
+                  </div>
+                  <div className="font-[var(--font-display)] text-2xl font-bold text-[#0E1726] tabular-nums">
+                    <AnimatedNumber value={p.reading.value} decimals={1} fallback="N/A" />
+                  </div>
+                  <div className="font-mono text-[11px] text-[#64748B] mt-0.5">{p.reading.unit}</div>
+                  <div className="text-[11px] text-[#334155] mt-2 truncate" title={p.desc}>
+                    {p.desc}
+                  </div>
+                </Surface>
+              </HoverLift>
+            );
+          })}
+        </div>
+      </StaggerItem>
+    </StaggerSection>
   );
 }

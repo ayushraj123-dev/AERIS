@@ -16,62 +16,62 @@ export function getAqiMeta(aqi: number | null): {
   if (aqi === null || Number.isNaN(aqi)) {
     return {
       category: 'Moderate',
-      colorClass: 'text-slate-300',
-      badgeClass: 'bg-slate-800/80 text-slate-300 border-slate-700',
-      ringColor: '#64748b',
+      colorClass: 'text-[#334155]',
+      badgeClass: 'bg-[#E2EAF3] text-[#334155] border-[#CBD5E1]',
+      ringColor: '#64748B',
       guidanceTier: 'Data unavailable',
     };
   }
   if (aqi <= 50) {
     return {
       category: 'Good',
-      colorClass: 'text-emerald-400',
-      badgeClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-      ringColor: '#34d399',
+      colorClass: 'text-[#059669]',
+      badgeClass: 'bg-[#DCFCE7] text-[#065F46] border-[#10B981]/40',
+      ringColor: '#10B981',
       guidanceTier: 'Low particulate concern',
     };
   }
   if (aqi <= 100) {
     return {
       category: 'Moderate',
-      colorClass: 'text-teal-300',
-      badgeClass: 'bg-teal-500/15 text-teal-300 border-teal-500/30',
-      ringColor: '#2dd4bf',
+      colorClass: 'text-[#0284C7]',
+      badgeClass: 'bg-[#E0F2FE] text-[#075985] border-[#0EA5E9]/40',
+      ringColor: '#0EA5E9',
       guidanceTier: 'Sensitive groups monitor symptoms',
     };
   }
   if (aqi <= 150) {
     return {
       category: 'Unhealthy for Sensitive Groups',
-      colorClass: 'text-amber-300',
-      badgeClass: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
-      ringColor: '#fbbf24',
+      colorClass: 'text-[#D97706]',
+      badgeClass: 'bg-[#FEF3C7] text-[#92400E] border-[#F59E0B]/45',
+      ringColor: '#F59E0B',
       guidanceTier: 'Reduce prolonged outdoor exertion for sensitive groups',
     };
   }
   if (aqi <= 200) {
     return {
       category: 'Unhealthy',
-      colorClass: 'text-orange-400',
-      badgeClass: 'bg-orange-500/15 text-orange-300 border-orange-500/30',
-      ringColor: '#fb923c',
+      colorClass: 'text-[#EA580C]',
+      badgeClass: 'bg-[#FFEDD5] text-[#9A3412] border-[#F97316]/45',
+      ringColor: '#F97316',
       guidanceTier: 'Move vigorous activities indoors; filter indoor air',
     };
   }
   if (aqi <= 300) {
     return {
       category: 'Very Unhealthy',
-      colorClass: 'text-rose-400',
-      badgeClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
-      ringColor: '#fb7185',
+      colorClass: 'text-[#E11D48]',
+      badgeClass: 'bg-[#FFE4E6] text-[#9F1239] border-[#F43F5E]/45',
+      ringColor: '#F43F5E',
       guidanceTier: 'Avoid outdoor exertion; prioritize clean-air rooms',
     };
   }
   return {
     category: 'Hazardous',
-    colorClass: 'text-red-400',
-    badgeClass: 'bg-red-500/20 text-red-300 border-red-500/40',
-    ringColor: '#f87171',
+    colorClass: 'text-[#BE123C]',
+    badgeClass: 'bg-[#FECDD3] text-[#881337] border-[#E11D48]/55',
+    ringColor: '#BE123C',
     guidanceTier: 'Emergency smog protocol; stay indoors with filtration',
   };
 }
@@ -85,25 +85,25 @@ export function getProvenanceBadge(provenance: DataProvenance): {
     case 'measured':
       return {
         label: 'Measured',
-        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+        className: 'bg-[#DCFCE7] text-[#065F46] border-[#10B981]/40',
         description: 'Direct station or assimilated current observation',
       };
     case 'forecast':
       return {
         label: 'Forecast',
-        className: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+        className: 'bg-[#E0F2FE] text-[#075985] border-[#0EA5E9]/40',
         description: 'Atmospheric model forecast for upcoming hours',
       };
     case 'modeled':
       return {
         label: 'Modeled',
-        className: 'bg-teal-500/15 text-teal-300 border-teal-500/30',
+        className: 'bg-[#E2EAF3] text-[#1E3A8A] border-[#93C5FD]',
         description: 'Regional chemical transport / reanalysis estimate',
       };
     case 'sample':
       return {
         label: 'Sample Data',
-        className: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
+        className: 'bg-[#FEF3C7] text-[#92400E] border-[#F59E0B]/45',
         description: 'Illustrative fallback dataset used because live API was unreachable',
       };
   }

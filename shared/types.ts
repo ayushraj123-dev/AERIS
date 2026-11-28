@@ -149,6 +149,22 @@ export interface HourlyTrendPoint {
   provenance: DataProvenance;
 }
 
+export interface MeasuredStationSummary {
+  id: string;
+  name: string;
+  provider: string;
+  distanceKm: number;
+  aqi: number | null;
+  timestamp: string | null;
+  pollutants: Array<{
+    parameter: string;
+    label: string;
+    value: number;
+    unit: string;
+  }>;
+  stationUrl?: string;
+}
+
 export interface AirQualitySnapshot {
   location: LocationInfo;
   timestamp: string;
@@ -158,6 +174,8 @@ export interface AirQualitySnapshot {
   primaryProvenance: DataProvenance;
   isFallbackSample: boolean;
   fallbackReason?: string;
+  measuredStation?: MeasuredStationSummary;
+  stationSearchNote?: string;
   airQuality: AirQualityMetrics;
   weather: WeatherMetrics;
   hourlyTrend: HourlyTrendPoint[];
@@ -293,4 +311,92 @@ export interface ChatMessage {
     assumptions?: string[];
     generatedBy: 'llm' | 'deterministic_fallback';
   };
+}
+
+export type AqiScalePreference = 'us_aqi' | 'eu_aqi';
+export type TemperatureUnit = 'celsius' | 'fahrenheit';
+export type WindSpeedUnit = 'kmh' | 'mph';
+export type ThemePreference = 'kinetic_light' | 'high_contrast';
+
+export interface NotificationPreferences {
+  emailAlertsEnabled: boolean;
+  aqiThreshold: number;
+  dailyBriefingDigest: boolean;
+}
+
+export interface PrivacyPreferences {
+  allowAiPersonalization: boolean;
+  saveSimulatorHistory: boolean;
+  locationPrecision: 'city' | 'exact';
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  fullName: string;
+  emailVerified: boolean;
+  hasPassword: boolean;
+  hasGoogleLinked: boolean;
+  createdAt: string;
+}
+
+export interface UserProfile {
+  userId: string;
+  displayName: string;
+  avatarDataUrl: string | null;
+  preferredLocation: LocationInfo | null;
+  aqiScale: AqiScalePreference;
+  temperatureUnit: TemperatureUnit;
+  windUnit: WindSpeedUnit;
+  themePreference: ThemePreference;
+  notifications: NotificationPreferences;
+  privacy: PrivacyPreferences;
+  onboardingCompleted: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SavedLocation extends LocationInfo {
+  id: string;
+  isDefault: boolean;
+  createdAt: string;
+}
+
+export interface SimulatorHistoryItem {
+  id: string;
+  timestamp: string;
+  fromMode: CommuteMode;
+  toMode: CommuteMode;
+  distanceKm: number;
+  co2SavedKg: number;
+}
+
+export interface UserModulePreferences {
+  planner: {
+    completedBlockIds: string[];
+    completedDate: string | null;
+  };
+  simulator: {
+    baselineMode: CommuteMode;
+    distanceKm: number;
+    history: SimulatorHistoryItem[];
+  };
+  indoor: {
+    defaultRoom: 'bedroom' | 'kitchen' | 'living' | 'kids';
+  };
+}
+
+export interface AuthSessionBundle {
+  authenticated: true;
+  user: AuthUser;
+  profile: UserProfile;
+  savedLocations: SavedLocation[];
+  familyContext: FamilyContextProfile;
+  ledger: ActionLedgerEntry[];
+  modulePreferences: UserModulePreferences;
+}
+
+export interface AuthProvidersInfo {
+  googleEnabled: boolean;
+  emailDeliveryEnabled: boolean;
 }

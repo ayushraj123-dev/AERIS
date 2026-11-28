@@ -167,8 +167,8 @@ export function WindStreamlineLayer({
         p.lat = nextLat;
         p.lon = nextLon;
 
-        const alpha = Math.min(0.75, 0.25 + vec.speedKmh / 40);
-        ctx.strokeStyle = `rgba(45, 212, 191, ${alpha.toFixed(2)})`;
+        const alpha = Math.min(0.85, 0.32 + vec.speedKmh / 38);
+        ctx.strokeStyle = `rgba(2, 132, 199, ${alpha.toFixed(2)})`;
         ctx.beginPath();
         ctx.moveTo(prevPt.x, prevPt.y);
         ctx.lineTo(nextPt.x, nextPt.y);
