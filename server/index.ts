@@ -81,7 +81,45 @@ const __dirname = path.dirname(__filename);
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  app.set('trust proxy', 1);
+
+  const allowedOrigins = new Set<string>([
+    'http://localhost:5173',
+    'http://127.0.0.1:5173',
+    'http://localhost:3001',
+    'http://127.0.0.1:3001',
+  ]);
+  if (process.env.APP_BASE_URL?.trim()) {
+    allowedOrigins.add(process.env.APP_BASE_URL.trim().replace(/\/+$/, ''));
+  }
+  if (process.env.CORS_ORIGIN?.trim()) {
+    for (const origin of process.env.CORS_ORIGIN.split(',')) {
+      const cleaned = origin.trim().replace(/\/+$/, '');
+      if (cleaned) allowedOrigins.add(cleaned);
+    }
+  }
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.has(origin.replace(/\/+$/, ''))) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error('Origin not allowed by CORS policy'));
+      },
+      credentials: true,
+    })
+  );
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'geolocation=(self)');
+    next();
+  });
+
   app.use(express.json({ limit: '1mb' }));
 
   const aiRateLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30 });
@@ -94,7 +132,8 @@ export function createApp() {
       res.status(err.status).json({ error: err.message });
       return;
     }
-    const msg = err instanceof Error ? err.message : fallbackMessage;
+    const rawMsg = err instanceof Error ? err.message : fallbackMessage;
+    const msg = process.env.NODE_ENV === 'production' ? fallbackMessage : rawMsg;
     res.status(500).json({ error: msg });
   }
 
@@ -130,13 +169,22 @@ export function createApp() {
 
   app.get('/api/health', (_req, res) => {
     const aiStatus = getAiProviderStatus();
+    const envDiag = getEnvDiagnostics();
     res.json({
       status: 'ok',
       service: 'aeris-api',
       aiMode: aiStatus.effectiveMode,
       ai: aiStatus,
       airQualityProvider: 'open-meteo',
-      env: getEnvDiagnostics(),
+      env:
+        process.env.NODE_ENV === 'production'
+          ? {
+              envFileFound: envDiag.envFileFound,
+              envLoadSucceeded: envDiag.envLoadSucceeded,
+              waqiTokenNonEmpty: envDiag.waqiTokenNonEmpty,
+              openaqKeyNonEmpty: envDiag.openaqKeyNonEmpty,
+            }
+          : envDiag,
       timestamp: new Date().toISOString(),
     });
   });
@@ -726,6 +774,10 @@ export function createApp() {
       }
       handleRouteError(res, err, 'Unable to deliver your message right now.');
     }
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   // Serve built frontend in production
