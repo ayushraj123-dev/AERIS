@@ -73,6 +73,7 @@ import {
   updateUserProfile,
   verifyEmailWithToken,
 } from './services/authService.js';
+import { getActiveDbDialect, initDatabase } from './db.js';
 import type { FamilyContextProfile, StructuredAIContext } from '../shared/types.js';
 import { DEFAULT_FAMILY_CONTEXT } from '../shared/defaults.js';
 
@@ -137,13 +138,13 @@ export function createApp() {
     res.status(500).json({ error: msg });
   }
 
-  function applyAiPrivacyPolicy(
+  async function applyAiPrivacyPolicy(
     req: AuthenticatedRequest,
     context: StructuredAIContext
-  ): StructuredAIContext {
+  ): Promise<StructuredAIContext> {
     if (!req.authUser) return context;
     try {
-      const bundle = getUserBundle(req.authUser.id);
+      const bundle = await getUserBundle(req.authUser.id);
       if (bundle.profile.privacy.allowAiPersonalization) {
         return context;
       }
@@ -175,6 +176,10 @@ export function createApp() {
       service: 'aeris-api',
       aiMode: aiStatus.effectiveMode,
       ai: aiStatus,
+      database: {
+        dialect: getActiveDbDialect(),
+        externalConfigured: Boolean(process.env.DATABASE_URL?.trim()),
+      },
       airQualityProvider: 'open-meteo',
       env:
         process.env.NODE_ENV === 'production'
@@ -326,7 +331,7 @@ export function createApp() {
       return;
     }
     try {
-      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const safeContext = await applyAiPrivacyPolicy(req, check.context);
       const result = await generateRecommendation(safeContext);
       res.json(result);
     } catch (err) {
@@ -342,7 +347,7 @@ export function createApp() {
       return;
     }
     try {
-      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const safeContext = await applyAiPrivacyPolicy(req, check.context);
       const result = await generateDailyPlanner(safeContext);
       res.json(result);
     } catch (err) {
@@ -378,7 +383,7 @@ export function createApp() {
       : [];
 
     try {
-      const safeContext = applyAiPrivacyPolicy(req, check.context);
+      const safeContext = await applyAiPrivacyPolicy(req, check.context);
       const reply = await generateChatReply(safeContext, message, history);
       res.json(reply);
     } catch (err) {
@@ -395,13 +400,13 @@ export function createApp() {
     res.json(getAuthProvidersInfo());
   });
 
-  app.get('/api/auth/session', attachSessionUser, (req: AuthenticatedRequest, res) => {
+  app.get('/api/auth/session', attachSessionUser, async (req: AuthenticatedRequest, res) => {
     if (!req.authUser) {
       res.json({ authenticated: false });
       return;
     }
     try {
-      const bundle = getUserBundle(req.authUser.id);
+      const bundle = await getUserBundle(req.authUser.id);
       res.json(bundle);
     } catch {
       clearSessionCookie(res);
@@ -429,9 +434,9 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/login', authRateLimiter, (req, res) => {
+  app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     try {
-      const result = loginUser({
+      const result = await loginUser({
         email: String(req.body?.email || ''),
         password: String(req.body?.password || ''),
         rememberMe: req.body?.rememberMe !== false,
@@ -443,8 +448,8 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/logout', attachSessionUser, (req: AuthenticatedRequest, res) => {
-    logoutSession(req.authSessionToken);
+  app.post('/api/auth/logout', attachSessionUser, async (req: AuthenticatedRequest, res) => {
+    await logoutSession(req.authSessionToken);
     clearSessionCookie(res);
     res.json({ success: true });
   });
@@ -458,9 +463,9 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/reset-password', authRateLimiter, (req, res) => {
+  app.post('/api/auth/reset-password', authRateLimiter, async (req, res) => {
     try {
-      resetPasswordWithToken({
+      await resetPasswordWithToken({
         token: String(req.body?.token || ''),
         newPassword: String(req.body?.newPassword || ''),
         confirmPassword: String(req.body?.confirmPassword || ''),
@@ -472,9 +477,9 @@ export function createApp() {
     }
   });
 
-  app.post('/api/auth/verify-email', authRateLimiter, (req, res) => {
+  app.post('/api/auth/verify-email', authRateLimiter, async (req, res) => {
     try {
-      const result = verifyEmailWithToken(String(req.body?.token || ''));
+      const result = await verifyEmailWithToken(String(req.body?.token || ''));
       res.json(result);
     } catch (err) {
       handleRouteError(res, err, 'Email verification failed.');
@@ -527,16 +532,16 @@ export function createApp() {
     }
   });
 
-  app.get('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       res.json({ user: bundle.user, profile: bundle.profile });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load profile.');
     }
   });
 
-  app.patch('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/profile', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
       const updates: Record<string, unknown> = { ...req.body };
       if (updates.preferredLocation !== undefined && updates.preferredLocation !== null) {
@@ -547,34 +552,34 @@ export function createApp() {
         }
         updates.preferredLocation = locCheck.location;
       }
-      const profile = updateUserProfile(req.authUser!.id, updates as never);
+      const profile = await updateUserProfile(req.authUser!.id, updates as never);
       res.json({ profile });
     } catch (err) {
       handleRouteError(res, err, 'Failed to update profile.');
     }
   });
 
-  app.post('/api/profile/avatar', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/profile/avatar', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const profile = updateUserAvatar(req.authUser!.id, req.body?.dataUrl);
+      const profile = await updateUserAvatar(req.authUser!.id, req.body?.dataUrl);
       res.json({ profile });
     } catch (err) {
       handleRouteError(res, err, 'Failed to update avatar.');
     }
   });
 
-  app.delete('/api/profile/avatar', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/profile/avatar', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const profile = updateUserAvatar(req.authUser!.id, null);
+      const profile = await updateUserAvatar(req.authUser!.id, null);
       res.json({ profile });
     } catch (err) {
       handleRouteError(res, err, 'Failed to remove avatar.');
     }
   });
 
-  app.post('/api/profile/change-password', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/profile/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const result = changeUserPassword({
+      const result = await changeUserPassword({
         userId: req.authUser!.id,
         currentPassword: String(req.body?.currentPassword || ''),
         newPassword: String(req.body?.newPassword || ''),
@@ -588,9 +593,9 @@ export function createApp() {
     }
   });
 
-  app.delete('/api/account', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/account', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      deleteUserAccount({
+      await deleteUserAccount({
         userId: req.authUser!.id,
         confirmation: String(req.body?.confirmation || ''),
         currentPassword:
@@ -603,23 +608,23 @@ export function createApp() {
     }
   });
 
-  app.get('/api/locations', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/locations', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       res.json({ savedLocations: bundle.savedLocations });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load saved locations.');
     }
   });
 
-  app.post('/api/locations', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/locations', requireAuth, async (req: AuthenticatedRequest, res) => {
     const locCheck = validateLocationPayload(req.body?.location ?? req.body);
     if (!locCheck.valid) {
       res.status(400).json({ error: locCheck.error });
       return;
     }
     try {
-      const savedLocations = addSavedLocationForUser(
+      const savedLocations = await addSavedLocationForUser(
         req.authUser!.id,
         locCheck.location,
         req.body?.makeDefault !== false
@@ -630,41 +635,41 @@ export function createApp() {
     }
   });
 
-  app.patch('/api/locations/:id/default', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/locations/:id/default', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const result = setDefaultSavedLocationForUser(req.authUser!.id, String(req.params.id));
+      const result = await setDefaultSavedLocationForUser(req.authUser!.id, String(req.params.id));
       res.json(result);
     } catch (err) {
       handleRouteError(res, err, 'Failed to set default location.');
     }
   });
 
-  app.delete('/api/locations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/locations/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const savedLocations = removeSavedLocationForUser(req.authUser!.id, String(req.params.id));
+      const savedLocations = await removeSavedLocationForUser(req.authUser!.id, String(req.params.id));
       res.json({ savedLocations });
     } catch (err) {
       handleRouteError(res, err, 'Failed to delete saved location.');
     }
   });
 
-  app.get('/api/family-context', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/family-context', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       res.json({ familyContext: bundle.familyContext });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load family context.');
     }
   });
 
-  app.put('/api/family-context', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.put('/api/family-context', requireAuth, async (req: AuthenticatedRequest, res) => {
     const check = validateFamilyProfilePayload(req.body?.familyContext ?? req.body);
     if (!check.valid) {
       res.status(400).json({ error: check.error });
       return;
     }
     try {
-      const familyContext = saveFamilyContextForUser(
+      const familyContext = await saveFamilyContextForUser(
         req.authUser!.id,
         check.profile as FamilyContextProfile
       );
@@ -674,50 +679,50 @@ export function createApp() {
     }
   });
 
-  app.get('/api/ledger', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/ledger', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       res.json({ ledger: bundle.ledger });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load impact ledger.');
     }
   });
 
-  app.post('/api/ledger', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/ledger', requireAuth, async (req: AuthenticatedRequest, res) => {
     const check = validateLedgerEntryPayload(req.body?.entry ?? req.body);
     if (!check.valid) {
       res.status(400).json({ error: check.error });
       return;
     }
     try {
-      const entry = addLedgerEntryForUser(req.authUser!.id, check.entry);
+      const entry = await addLedgerEntryForUser(req.authUser!.id, check.entry);
       res.status(201).json({ entry });
     } catch (err) {
       handleRouteError(res, err, 'Failed to add impact ledger entry.');
     }
   });
 
-  app.delete('/api/ledger/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/ledger/:id', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      removeLedgerEntryForUser(req.authUser!.id, String(req.params.id));
+      await removeLedgerEntryForUser(req.authUser!.id, String(req.params.id));
       res.json({ success: true });
     } catch (err) {
       handleRouteError(res, err, 'Failed to delete ledger entry.');
     }
   });
 
-  app.get('/api/preferences/modules', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/preferences/modules', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       res.json({ modulePreferences: bundle.modulePreferences });
     } catch (err) {
       handleRouteError(res, err, 'Failed to load module preferences.');
     }
   });
 
-  app.patch('/api/preferences/modules', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/preferences/modules', requireAuth, async (req: AuthenticatedRequest, res) => {
     try {
-      const modulePreferences = updateModulePreferencesForUser(req.authUser!.id, req.body || {});
+      const modulePreferences = await updateModulePreferencesForUser(req.authUser!.id, req.body || {});
       res.json({ modulePreferences });
     } catch (err) {
       handleRouteError(res, err, 'Failed to update module preferences.');
@@ -736,7 +741,7 @@ export function createApp() {
     }
 
     try {
-      const bundle = getUserBundle(req.authUser!.id);
+      const bundle = await getUserBundle(req.authUser!.id);
       const authEmail = bundle.user.email.trim().toLowerCase();
       if (!isValidEmail(authEmail)) {
         res.status(400).json({ error: 'Authenticated account does not have a valid email address.' });
@@ -801,8 +806,19 @@ const isDirectRun =
 
 if (isDirectRun) {
   const port = Number(process.env.PORT) || 3001;
-  const app = createApp();
-  app.listen(port, () => {
-    console.log(`[AERIS API] Server listening on http://localhost:${port}`);
-  });
+  initDatabase()
+    .then(() => {
+      const app = createApp();
+      app.listen(port, () => {
+        console.log(`[AERIS API] Server listening on http://localhost:${port} (db=${getActiveDbDialect()})`);
+      });
+    })
+    .catch((err) => {
+      console.error(
+        `[AERIS DB] Startup aborted: database initialization failed (${
+          err instanceof Error ? err.message : 'Unknown error'
+        }).`
+      );
+      process.exit(1);
+    });
 }

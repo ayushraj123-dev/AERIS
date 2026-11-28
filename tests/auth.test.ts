@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type http from 'http';
 import { createApp } from '../server/index';
-import { getDb, resetDbForTests } from '../server/db';
+import { getDb, initDatabase, resetDbForTests } from '../server/db';
 import { DEFAULT_FAMILY_CONTEXT } from '../shared/defaults';
 import { buildRouteUrl, parseLocationRoute } from '../src/lib/routes';
 
@@ -23,7 +23,8 @@ describe('AERIS Authentication, Profiles, Routing & Data Isolation', () => {
   beforeAll(async () => {
     process.env.AERIS_DB_PATH = ':memory:';
     process.env.NODE_ENV = 'test';
-    resetDbForTests();
+    await resetDbForTests();
+    await initDatabase();
     const app = createApp();
     await new Promise<void>((resolve) => {
       server = app.listen(0, '127.0.0.1', () => {
@@ -37,16 +38,16 @@ describe('AERIS Authentication, Profiles, Routing & Data Isolation', () => {
 
   afterAll(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    resetDbForTests();
+    await resetDbForTests();
     if (prevDbPath !== undefined) process.env.AERIS_DB_PATH = prevDbPath;
     else delete process.env.AERIS_DB_PATH;
     if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
     else delete process.env.NODE_ENV;
   });
 
-  beforeEach(() => {
-    resetDbForTests();
-    getDb();
+  beforeEach(async () => {
+    await resetDbForTests();
+    await initDatabase();
   });
 
   async function api(
@@ -445,10 +446,11 @@ describe('AERIS Authentication, Profiles, Routing & Data Isolation', () => {
       ).res.status
     ).toBe(401);
 
-    const db = getDb();
-    const leftoverLedger = db
-      .prepare('SELECT COUNT(*) AS cnt FROM impact_ledger_entries WHERE user_id = ?')
-      .get(userA.body.user.id) as { cnt: number };
-    expect(leftoverLedger.cnt).toBe(0);
+    const db = await getDb();
+    const leftoverLedger = await db.get<{ cnt: number | string }>(
+      'SELECT COUNT(*) AS cnt FROM impact_ledger_entries WHERE user_id = ?',
+      [userA.body.user.id]
+    );
+    expect(Number(leftoverLedger?.cnt ?? 0)).toBe(0);
   });
 });

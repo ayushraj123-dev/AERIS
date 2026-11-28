@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type http from 'http';
 import { createApp } from '../server/index';
-import { getDb, resetDbForTests } from '../server/db';
+import { initDatabase, resetDbForTests } from '../server/db';
 import {
   buildContactEmailContent,
   resetContactServiceForTests,
@@ -30,8 +30,8 @@ async function withAuthenticatedContactServer(
   const prevNodeEnv = process.env.NODE_ENV;
   process.env.AERIS_DB_PATH = ':memory:';
   process.env.NODE_ENV = 'test';
-  resetDbForTests();
-  getDb();
+  await resetDbForTests();
+  await initDatabase();
 
   const app = createApp();
   let server!: http.Server;
@@ -74,7 +74,7 @@ async function withAuthenticatedContactServer(
     await fn({ baseUrl, cookie, userEmail, userName, postContact });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    resetDbForTests();
+    await resetDbForTests();
     if (prevDbPath !== undefined) process.env.AERIS_DB_PATH = prevDbPath;
     else delete process.env.AERIS_DB_PATH;
     if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;

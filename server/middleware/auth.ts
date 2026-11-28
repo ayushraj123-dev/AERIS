@@ -36,7 +36,9 @@ export function setSessionCookie(
   const isSecure =
     req.secure ||
     req.headers['x-forwarded-proto'] === 'https' ||
-    (process.env.NODE_ENV === 'production' && !req.hostname.includes('localhost') && req.hostname !== '127.0.0.1');
+    (process.env.NODE_ENV === 'production' &&
+      !req.hostname.includes('localhost') &&
+      req.hostname !== '127.0.0.1');
 
   res.cookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
@@ -58,28 +60,49 @@ export function clearSessionCookie(res: Response): void {
 /**
  * Attaches the validated authenticated user (if a valid HTTP-only session cookie is present).
  */
-export function attachSessionUser(req: AuthenticatedRequest, _res: Response, next: NextFunction): void {
-  const cookies = parseCookies(req.headers.cookie);
-  const token = cookies[SESSION_COOKIE_NAME];
-  if (token) {
-    const user = resolveSessionUser(token);
-    if (user) {
-      req.authUser = user;
-      req.authSessionToken = token;
+export async function attachSessionUser(
+  req: AuthenticatedRequest,
+  _res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    if (token) {
+      const user = await resolveSessionUser(token);
+      if (user) {
+        req.authUser = user;
+        req.authSessionToken = token;
+      }
     }
+    next();
+  } catch (err) {
+    next(err);
   }
-  next();
 }
 
 /**
  * Enforces an authenticated session derived exclusively from the server-validated cookie.
  */
-export function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  attachSessionUser(req, res, () => {
-    if (!req.authUser) {
-      res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
-      return;
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    if (token) {
+      const user = await resolveSessionUser(token);
+      if (user) {
+        req.authUser = user;
+        req.authSessionToken = token;
+        next();
+        return;
+      }
     }
-    next();
-  });
+    res.status(401).json({ error: 'Authentication required. Please sign in to continue.' });
+  } catch (err) {
+    next(err);
+  }
 }

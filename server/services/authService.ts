@@ -19,10 +19,10 @@ import {
 import { getDb, withTransaction } from '../db.js';
 import { redactSecrets } from './aiService.js';
 
-const SESSION_SHORT_MS = 24 * 60 * 60 * 1000; // 1 day
-const SESSION_REMEMBER_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
-const RESET_TOKEN_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const SESSION_SHORT_MS = 24 * 60 * 60 * 1000;
+const SESSION_REMEMBER_MS = 30 * 24 * 60 * 60 * 1000;
+const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
+const VERIFY_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_AVATAR_BYTES = 256 * 1024;
 const MAX_SAVED_LOCATIONS = 20;
 
@@ -160,86 +160,84 @@ async function deliverAuthEmail(params: {
   }
 }
 
-function createSessionForUser(
+async function createSessionForUser(
   userId: string,
   rememberMe: boolean
-): { token: string; maxAgeMs: number } {
-  const db = getDb();
+): Promise<{ token: string; maxAgeMs: number }> {
+  const db = await getDb();
   const now = new Date();
   const maxAgeMs = rememberMe ? SESSION_REMEMBER_MS : SESSION_SHORT_MS;
   const expiresAt = new Date(now.getTime() + maxAgeMs).toISOString();
   const rawToken = crypto.randomBytes(32).toString('base64url');
   const sessionId = `ses_${crypto.randomUUID()}`;
 
-  db.prepare(
+  await db.run(
     `INSERT INTO sessions (id, user_id, token_hash, remember_me, expires_at, created_at, last_seen_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    sessionId,
-    userId,
-    sha256Hex(rawToken),
-    rememberMe ? 1 : 0,
-    expiresAt,
-    now.toISOString(),
-    now.toISOString()
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      sessionId,
+      userId,
+      sha256Hex(rawToken),
+      rememberMe ? 1 : 0,
+      expiresAt,
+      now.toISOString(),
+      now.toISOString(),
+    ]
   );
 
-  // Opportunistic expired session cleanup
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(now.toISOString());
+  await db.run('DELETE FROM sessions WHERE expires_at <= ?', [now.toISOString()]);
 
   return { token: rawToken, maxAgeMs };
 }
 
-function createOneTimeToken(
+async function createOneTimeToken(
   userId: string,
   purpose: 'email_verify' | 'password_reset',
   ttlMs: number
-): string {
-  const db = getDb();
+): Promise<string> {
+  const db = await getDb();
   const now = new Date();
   const expiresAt = new Date(now.getTime() + ttlMs).toISOString();
   const rawToken = crypto.randomBytes(32).toString('base64url');
 
-  // Invalidate previous unused tokens for same user + purpose to avoid token accumulation
-  db.prepare(
-    `UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL`
-  ).run(now.toISOString(), userId, purpose);
+  await db.run(
+    `UPDATE auth_tokens SET used_at = ? WHERE user_id = ? AND purpose = ? AND used_at IS NULL`,
+    [now.toISOString(), userId, purpose]
+  );
 
-  db.prepare(
+  await db.run(
     `INSERT INTO auth_tokens (id, user_id, purpose, token_hash, expires_at, used_at, created_at)
-     VALUES (?, ?, ?, ?, ?, NULL, ?)`
-  ).run(`tok_${crypto.randomUUID()}`, userId, purpose, sha256Hex(rawToken), expiresAt, now.toISOString());
+     VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+    [`tok_${crypto.randomUUID()}`, userId, purpose, sha256Hex(rawToken), expiresAt, now.toISOString()]
+  );
 
   return rawToken;
 }
 
-export function resolveSessionUser(rawToken: string): AuthUser | null {
+export async function resolveSessionUser(rawToken: string): Promise<AuthUser | null> {
   if (!rawToken) return null;
-  const db = getDb();
+  const db = await getDb();
   const nowIso = new Date().toISOString();
-  const row = db
-    .prepare(
-      `SELECT u.id, u.email, u.full_name, u.password_hash, u.google_sub, u.email_verified, u.created_at, s.id AS session_id
-       FROM sessions s
-       JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ? AND s.expires_at > ?`
-    )
-    .get(sha256Hex(rawToken), nowIso) as
-    | {
-        id: string;
-        email: string;
-        full_name: string;
-        password_hash: string | null;
-        google_sub: string | null;
-        email_verified: number;
-        created_at: string;
-        session_id: string;
-      }
-    | undefined;
+  const row = await db.get<{
+    id: string;
+    email: string;
+    full_name: string;
+    password_hash: string | null;
+    google_sub: string | null;
+    email_verified: number;
+    created_at: string;
+    session_id: string;
+  }>(
+    `SELECT u.id, u.email, u.full_name, u.password_hash, u.google_sub, u.email_verified, u.created_at, s.id AS session_id
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ? AND s.expires_at > ?`,
+    [sha256Hex(rawToken), nowIso]
+  );
 
   if (!row) return null;
 
-  db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(nowIso, row.session_id);
+  await db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ?', [nowIso, row.session_id]);
 
   return {
     id: row.id,
@@ -261,98 +259,84 @@ function parseJsonSafe<T>(raw: string | null | undefined, fallback: T): T {
   }
 }
 
-export function getUserBundle(userId: string): AuthSessionBundle {
-  const db = getDb();
+export async function getUserBundle(userId: string): Promise<AuthSessionBundle> {
+  const db = await getDb();
 
-  const userRow = db
-    .prepare(
-      `SELECT id, email, full_name, password_hash, google_sub, email_verified, created_at
-       FROM users WHERE id = ?`
-    )
-    .get(userId) as
-    | {
-        id: string;
-        email: string;
-        full_name: string;
-        password_hash: string | null;
-        google_sub: string | null;
-        email_verified: number;
-        created_at: string;
-      }
-    | undefined;
+  const userRow = await db.get<{
+    id: string;
+    email: string;
+    full_name: string;
+    password_hash: string | null;
+    google_sub: string | null;
+    email_verified: number;
+    created_at: string;
+  }>(
+    `SELECT id, email, full_name, password_hash, google_sub, email_verified, created_at
+     FROM users WHERE id = ?`,
+    [userId]
+  );
 
   if (!userRow) {
     throw new AuthServiceError('User account not found.', 404);
   }
 
-  const profileRow = db
-    .prepare('SELECT * FROM profiles WHERE user_id = ?')
-    .get(userId) as
-    | {
-        user_id: string;
-        display_name: string;
-        avatar_data_url: string | null;
-        preferred_location_json: string | null;
-        aqi_scale: 'us_aqi' | 'eu_aqi';
-        temperature_unit: 'celsius' | 'fahrenheit';
-        wind_unit: 'kmh' | 'mph';
-        theme_preference: 'kinetic_light' | 'high_contrast';
-        notifications_json: string;
-        privacy_json: string;
-        onboarding_completed: number;
-        created_at: string;
-        updated_at: string;
-      }
-    | undefined;
-
-  const locationRows = db
-    .prepare(
+  const [profileRow, locationRows, familyRow, ledgerRows, modRow] = await Promise.all([
+    db.get<{
+      user_id: string;
+      display_name: string;
+      avatar_data_url: string | null;
+      preferred_location_json: string | null;
+      aqi_scale: 'us_aqi' | 'eu_aqi';
+      temperature_unit: 'celsius' | 'fahrenheit';
+      wind_unit: 'kmh' | 'mph';
+      theme_preference: 'kinetic_light' | 'high_contrast';
+      notifications_json: string;
+      privacy_json: string;
+      onboarding_completed: number;
+      created_at: string;
+      updated_at: string;
+    }>('SELECT * FROM profiles WHERE user_id = ?', [userId]),
+    db.all<{
+      id: string;
+      name: string;
+      region: string | null;
+      country: string;
+      latitude: number;
+      longitude: number;
+      timezone: string;
+      location_source: string | null;
+      is_default: number;
+      created_at: string;
+    }>(
       `SELECT id, name, region, country, latitude, longitude, timezone, location_source, is_default, created_at
-       FROM saved_locations WHERE user_id = ? ORDER BY is_default DESC, created_at DESC`
-    )
-    .all(userId) as Array<{
-    id: string;
-    name: string;
-    region: string | null;
-    country: string;
-    latitude: number;
-    longitude: number;
-    timezone: string;
-    location_source: string | null;
-    is_default: number;
-    created_at: string;
-  }>;
-
-  const familyRow = db
-    .prepare('SELECT data_json FROM family_contexts WHERE user_id = ?')
-    .get(userId) as { data_json: string } | undefined;
-
-  const ledgerRows = db
-    .prepare(
+       FROM saved_locations WHERE user_id = ? ORDER BY is_default DESC, created_at DESC`,
+      [userId]
+    ),
+    db.get<{ data_json: string }>('SELECT data_json FROM family_contexts WHERE user_id = ?', [
+      userId,
+    ]),
+    db.all<{
+      id: string;
+      timestamp: string;
+      title: string;
+      category: ActionLedgerEntry['category'];
+      notes: string;
+      transport_comparison_json: string | null;
+      exposure_note: string;
+    }>(
       `SELECT id, timestamp, title, category, notes, transport_comparison_json, exposure_note
-       FROM impact_ledger_entries WHERE user_id = ? ORDER BY timestamp DESC`
-    )
-    .all(userId) as Array<{
-    id: string;
-    timestamp: string;
-    title: string;
-    category: ActionLedgerEntry['category'];
-    notes: string;
-    transport_comparison_json: string | null;
-    exposure_note: string;
-  }>;
-
-  const modRow = db
-    .prepare(
-      'SELECT planner_prefs_json, simulator_prefs_json, indoor_prefs_json FROM user_module_preferences WHERE user_id = ?'
-    )
-    .get(userId) as
-    | {
-        planner_prefs_json: string;
-        simulator_prefs_json: string;
-        indoor_prefs_json: string;
-      }
-    | undefined;
+       FROM impact_ledger_entries WHERE user_id = ? ORDER BY timestamp DESC`,
+      [userId]
+    ),
+    db.get<{
+      planner_prefs_json: string;
+      simulator_prefs_json: string;
+      indoor_prefs_json: string;
+    }>(
+      'SELECT planner_prefs_json, simulator_prefs_json, indoor_prefs_json FROM user_module_preferences WHERE user_id = ?',
+      [userId]
+    ),
+  ]);
 
   const user: AuthUser = {
     id: userRow.id,
@@ -401,8 +385,8 @@ export function getUserBundle(userId: string): AuthSessionBundle {
     name: row.name,
     region: row.region ?? undefined,
     country: row.country,
-    latitude: row.latitude,
-    longitude: row.longitude,
+    latitude: Number(row.latitude),
+    longitude: Number(row.longitude),
     timezone: row.timezone,
     locationSource: (row.location_source as LocationInfo['locationSource']) ?? undefined,
     isDefault: Boolean(row.is_default),
@@ -473,8 +457,8 @@ export async function registerUser(params: {
   }
 
   const email = normalizeEmail(params.email);
-  const db = getDb();
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
+  const db = await getDb();
+  const existing = await db.get<{ id: string }>('SELECT id FROM users WHERE email = ?', [email]);
   if (existing) {
     throw new AuthServiceError('An account with this email already exists.', 409);
   }
@@ -483,48 +467,49 @@ export async function registerUser(params: {
   const nowIso = new Date().toISOString();
   const passwordHash = hashPassword(params.password);
 
-  withTransaction((tx) => {
-    tx.prepare(
+  await withTransaction(async (tx) => {
+    await tx.run(
       `INSERT INTO users (id, email, password_hash, full_name, google_sub, email_verified, created_at, updated_at)
-       VALUES (?, ?, ?, ?, NULL, 0, ?, ?)`
-    ).run(userId, email, passwordHash, fullName, nowIso, nowIso);
+       VALUES (?, ?, ?, ?, NULL, 0, ?, ?)`,
+      [userId, email, passwordHash, fullName, nowIso, nowIso]
+    );
 
-    tx.prepare(
+    await tx.run(
       `INSERT INTO profiles (
         user_id, display_name, avatar_data_url, preferred_location_json,
         aqi_scale, temperature_unit, wind_unit, theme_preference,
         notifications_json, privacy_json, onboarding_completed, created_at, updated_at
-      ) VALUES (?, ?, NULL, NULL, 'us_aqi', 'celsius', 'kmh', 'kinetic_light', ?, ?, 0, ?, ?)`
-    ).run(
-      userId,
-      fullName,
-      JSON.stringify(DEFAULT_NOTIFICATION_PREFERENCES),
-      JSON.stringify(DEFAULT_PRIVACY_PREFERENCES),
-      nowIso,
-      nowIso
+      ) VALUES (?, ?, NULL, NULL, 'us_aqi', 'celsius', 'kmh', 'kinetic_light', ?, ?, 0, ?, ?)`,
+      [
+        userId,
+        fullName,
+        JSON.stringify(DEFAULT_NOTIFICATION_PREFERENCES),
+        JSON.stringify(DEFAULT_PRIVACY_PREFERENCES),
+        nowIso,
+        nowIso,
+      ]
     );
 
-    tx.prepare(
-      `INSERT INTO family_contexts (user_id, data_json, updated_at) VALUES (?, ?, ?)`
-    ).run(
+    await tx.run(`INSERT INTO family_contexts (user_id, data_json, updated_at) VALUES (?, ?, ?)`, [
       userId,
       JSON.stringify({ ...DEFAULT_FAMILY_CONTEXT, householdName: `${fullName.split(' ')[0]}'s Household` }),
-      nowIso
-    );
+      nowIso,
+    ]);
 
-    tx.prepare(
+    await tx.run(
       `INSERT INTO user_module_preferences (user_id, planner_prefs_json, simulator_prefs_json, indoor_prefs_json, updated_at)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(
-      userId,
-      JSON.stringify(DEFAULT_MODULE_PREFERENCES.planner),
-      JSON.stringify(DEFAULT_MODULE_PREFERENCES.simulator),
-      JSON.stringify(DEFAULT_MODULE_PREFERENCES.indoor),
-      nowIso
+       VALUES (?, ?, ?, ?, ?)`,
+      [
+        userId,
+        JSON.stringify(DEFAULT_MODULE_PREFERENCES.planner),
+        JSON.stringify(DEFAULT_MODULE_PREFERENCES.simulator),
+        JSON.stringify(DEFAULT_MODULE_PREFERENCES.indoor),
+        nowIso,
+      ]
     );
   });
 
-  const verifyToken = createOneTimeToken(userId, 'email_verify', VERIFY_TOKEN_TTL_MS);
+  const verifyToken = await createOneTimeToken(userId, 'email_verify', VERIFY_TOKEN_TTL_MS);
   const verifyPath = `/verify-email?token=${encodeURIComponent(verifyToken)}`;
   const verifyUrl = `${getAppBaseUrl()}${verifyPath}`;
 
@@ -535,8 +520,8 @@ export async function registerUser(params: {
     html: `<p>Welcome to AERIS, <strong>${fullName}</strong>.</p><p><a href="${verifyUrl}">Verify your email address</a></p>`,
   });
 
-  const session = createSessionForUser(userId, true);
-  const bundle = getUserBundle(userId);
+  const session = await createSessionForUser(userId, true);
+  const bundle = await getUserBundle(userId);
 
   return {
     bundle,
@@ -548,14 +533,14 @@ export async function registerUser(params: {
   };
 }
 
-export function loginUser(params: {
+export async function loginUser(params: {
   email: string;
   password: string;
   rememberMe?: boolean;
-}): {
+}): Promise<{
   bundle: AuthSessionBundle;
   session: { token: string; maxAgeMs: number };
-} {
+}> {
   if (!isValidEmail(params.email || '')) {
     throw new AuthServiceError('Please enter a valid email address.', 400);
   }
@@ -564,10 +549,11 @@ export function loginUser(params: {
   }
 
   const email = normalizeEmail(params.email);
-  const db = getDb();
-  const userRow = db
-    .prepare('SELECT id, password_hash FROM users WHERE email = ?')
-    .get(email) as { id: string; password_hash: string | null } | undefined;
+  const db = await getDb();
+  const userRow = await db.get<{ id: string; password_hash: string | null }>(
+    'SELECT id, password_hash FROM users WHERE email = ?',
+    [email]
+  );
 
   if (!userRow || !userRow.password_hash) {
     throw new AuthServiceError('Invalid email or password.', 401);
@@ -577,15 +563,15 @@ export function loginUser(params: {
     throw new AuthServiceError('Invalid email or password.', 401);
   }
 
-  const session = createSessionForUser(userRow.id, params.rememberMe !== false);
-  const bundle = getUserBundle(userRow.id);
+  const session = await createSessionForUser(userRow.id, params.rememberMe !== false);
+  const bundle = await getUserBundle(userRow.id);
   return { bundle, session };
 }
 
-export function logoutSession(rawToken: string | undefined): void {
+export async function logoutSession(rawToken: string | undefined): Promise<void> {
   if (!rawToken) return;
-  const db = getDb();
-  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(sha256Hex(rawToken));
+  const db = await getDb();
+  await db.run('DELETE FROM sessions WHERE token_hash = ?', [sha256Hex(rawToken)]);
 }
 
 export async function requestPasswordReset(emailRaw: string): Promise<{
@@ -597,10 +583,11 @@ export async function requestPasswordReset(emailRaw: string): Promise<{
     throw new AuthServiceError('Please enter a valid email address.', 400);
   }
   const email = normalizeEmail(emailRaw);
-  const db = getDb();
-  const userRow = db
-    .prepare('SELECT id, full_name FROM users WHERE email = ?')
-    .get(email) as { id: string; full_name: string } | undefined;
+  const db = await getDb();
+  const userRow = await db.get<{ id: string; full_name: string }>(
+    'SELECT id, full_name FROM users WHERE email = ?',
+    [email]
+  );
 
   const genericMessage =
     'If an account matches that email, password recovery instructions have been prepared.';
@@ -609,7 +596,7 @@ export async function requestPasswordReset(emailRaw: string): Promise<{
     return { message: genericMessage, delivered: false };
   }
 
-  const resetToken = createOneTimeToken(userRow.id, 'password_reset', RESET_TOKEN_TTL_MS);
+  const resetToken = await createOneTimeToken(userRow.id, 'password_reset', RESET_TOKEN_TTL_MS);
   const resetPath = `/reset-password?token=${encodeURIComponent(resetToken)}`;
   const resetUrl = `${getAppBaseUrl()}${resetPath}`;
 
@@ -629,11 +616,11 @@ export async function requestPasswordReset(emailRaw: string): Promise<{
   };
 }
 
-export function resetPasswordWithToken(params: {
+export async function resetPasswordWithToken(params: {
   token: string;
   newPassword: string;
   confirmPassword: string;
-}): void {
+}): Promise<void> {
   const rawToken = params.token?.trim();
   if (!rawToken) {
     throw new AuthServiceError('Recovery token is required.', 400);
@@ -646,63 +633,69 @@ export function resetPasswordWithToken(params: {
     throw new AuthServiceError('Password confirmation does not match.', 400);
   }
 
-  const db = getDb();
+  const db = await getDb();
   const nowIso = new Date().toISOString();
   const tokenHash = sha256Hex(rawToken);
-  const tokenRow = db
-    .prepare(
-      `SELECT id, user_id, expires_at, used_at FROM auth_tokens
-       WHERE token_hash = ? AND purpose = 'password_reset'`
-    )
-    .get(tokenHash) as
-    | { id: string; user_id: string; expires_at: string; used_at: string | null }
-    | undefined;
+  const tokenRow = await db.get<{
+    id: string;
+    user_id: string;
+    expires_at: string;
+    used_at: string | null;
+  }>(
+    `SELECT id, user_id, expires_at, used_at FROM auth_tokens
+     WHERE token_hash = ? AND purpose = 'password_reset'`,
+    [tokenHash]
+  );
 
   if (!tokenRow || tokenRow.used_at !== null || tokenRow.expires_at <= nowIso) {
     throw new AuthServiceError('This password recovery link is invalid or has expired.', 400);
   }
 
   const nextHash = hashPassword(params.newPassword);
-  withTransaction((tx) => {
-    tx.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+  await withTransaction(async (tx) => {
+    await tx.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
       nextHash,
       nowIso,
-      tokenRow.user_id
-    );
-    tx.prepare('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso, tokenRow.id);
-    // Revoke all active sessions on password reset
-    tx.prepare('DELETE FROM sessions WHERE user_id = ?').run(tokenRow.user_id);
+      tokenRow.user_id,
+    ]);
+    await tx.run('UPDATE auth_tokens SET used_at = ? WHERE id = ?', [nowIso, tokenRow.id]);
+    await tx.run('DELETE FROM sessions WHERE user_id = ?', [tokenRow.user_id]);
   });
 }
 
-export function verifyEmailWithToken(rawToken: string): { emailVerified: boolean; email: string } {
+export async function verifyEmailWithToken(
+  rawToken: string
+): Promise<{ emailVerified: boolean; email: string }> {
   const token = rawToken?.trim();
   if (!token) {
     throw new AuthServiceError('Verification token is required.', 400);
   }
-  const db = getDb();
+  const db = await getDb();
   const nowIso = new Date().toISOString();
-  const row = db
-    .prepare(
-      `SELECT t.id, t.user_id, t.expires_at, t.used_at, u.email
-       FROM auth_tokens t
-       JOIN users u ON u.id = t.user_id
-       WHERE t.token_hash = ? AND t.purpose = 'email_verify'`
-    )
-    .get(sha256Hex(token)) as
-    | { id: string; user_id: string; expires_at: string; used_at: string | null; email: string }
-    | undefined;
+  const row = await db.get<{
+    id: string;
+    user_id: string;
+    expires_at: string;
+    used_at: string | null;
+    email: string;
+  }>(
+    `SELECT t.id, t.user_id, t.expires_at, t.used_at, u.email
+     FROM auth_tokens t
+     JOIN users u ON u.id = t.user_id
+     WHERE t.token_hash = ? AND t.purpose = 'email_verify'`,
+    [sha256Hex(token)]
+  );
 
   if (!row || row.used_at !== null || row.expires_at <= nowIso) {
     throw new AuthServiceError('Verification link is invalid or has expired.', 400);
   }
 
-  withTransaction((tx) => {
-    tx.prepare('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?').run(
+  await withTransaction(async (tx) => {
+    await tx.run('UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?', [
       nowIso,
-      row.user_id
-    );
-    tx.prepare('UPDATE auth_tokens SET used_at = ? WHERE id = ?').run(nowIso, row.id);
+      row.user_id,
+    ]);
+    await tx.run('UPDATE auth_tokens SET used_at = ? WHERE id = ?', [nowIso, row.id]);
   });
 
   return { emailVerified: true, email: row.email };
@@ -712,16 +705,17 @@ export async function resendVerificationForUser(userId: string): Promise<{
   delivered: boolean;
   devVerificationPath?: string;
 }> {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT email, full_name, email_verified FROM users WHERE id = ?')
-    .get(userId) as { email: string; full_name: string; email_verified: number } | undefined;
+  const db = await getDb();
+  const row = await db.get<{ email: string; full_name: string; email_verified: number }>(
+    'SELECT email, full_name, email_verified FROM users WHERE id = ?',
+    [userId]
+  );
 
   if (!row) throw new AuthServiceError('Account not found.', 404);
   if (row.email_verified) {
     return { delivered: false };
   }
-  const verifyToken = createOneTimeToken(userId, 'email_verify', VERIFY_TOKEN_TTL_MS);
+  const verifyToken = await createOneTimeToken(userId, 'email_verify', VERIFY_TOKEN_TTL_MS);
   const verifyPath = `/verify-email?token=${encodeURIComponent(verifyToken)}`;
   const verifyUrl = `${getAppBaseUrl()}${verifyPath}`;
 
@@ -740,7 +734,7 @@ export async function resendVerificationForUser(userId: string): Promise<{
   };
 }
 
-export function updateUserProfile(
+export async function updateUserProfile(
   userId: string,
   updates: Partial<{
     displayName: string;
@@ -753,9 +747,9 @@ export function updateUserProfile(
     privacy: UserProfile['privacy'];
     onboardingCompleted: boolean;
   }>
-): UserProfile {
-  const db = getDb();
-  const current = getUserBundle(userId).profile;
+): Promise<UserProfile> {
+  const db = await getDb();
+  const current = (await getUserBundle(userId)).profile;
   const nowIso = new Date().toISOString();
 
   const displayName =
@@ -806,52 +800,54 @@ export function updateUserProfile(
       ? Boolean(updates.onboardingCompleted)
       : current.onboardingCompleted;
 
-  db.prepare(
+  await db.run(
     `UPDATE profiles
      SET display_name = ?, preferred_location_json = ?, aqi_scale = ?, temperature_unit = ?,
          wind_unit = ?, theme_preference = ?, notifications_json = ?, privacy_json = ?,
          onboarding_completed = ?, updated_at = ?
-     WHERE user_id = ?`
-  ).run(
-    displayName,
-    preferredLocation ? JSON.stringify(preferredLocation) : null,
-    aqiScale,
-    temperatureUnit,
-    windUnit,
-    themePreference,
-    JSON.stringify(notifications),
-    JSON.stringify(privacy),
-    onboardingCompleted ? 1 : 0,
-    nowIso,
-    userId
+     WHERE user_id = ?`,
+    [
+      displayName,
+      preferredLocation ? JSON.stringify(preferredLocation) : null,
+      aqiScale,
+      temperatureUnit,
+      windUnit,
+      themePreference,
+      JSON.stringify(notifications),
+      JSON.stringify(privacy),
+      onboardingCompleted ? 1 : 0,
+      nowIso,
+      userId,
+    ]
   );
 
-  return getUserBundle(userId).profile;
+  return (await getUserBundle(userId)).profile;
 }
 
-export function updateUserAvatar(userId: string, dataUrl: string | null): UserProfile {
-  const db = getDb();
+export async function updateUserAvatar(userId: string, dataUrl: string | null): Promise<UserProfile> {
+  const db = await getDb();
   const validated = dataUrl === null ? null : validateAvatarDataUrl(dataUrl);
   const nowIso = new Date().toISOString();
-  db.prepare('UPDATE profiles SET avatar_data_url = ?, updated_at = ? WHERE user_id = ?').run(
+  await db.run('UPDATE profiles SET avatar_data_url = ?, updated_at = ? WHERE user_id = ?', [
     validated,
     nowIso,
-    userId
-  );
-  return getUserBundle(userId).profile;
+    userId,
+  ]);
+  return (await getUserBundle(userId)).profile;
 }
 
-export function changeUserPassword(params: {
+export async function changeUserPassword(params: {
   userId: string;
   currentPassword: string;
   newPassword: string;
   confirmPassword: string;
   currentSessionToken?: string;
-}): { session: { token: string; maxAgeMs: number } } {
-  const db = getDb();
-  const userRow = db
-    .prepare('SELECT password_hash FROM users WHERE id = ?')
-    .get(params.userId) as { password_hash: string | null } | undefined;
+}): Promise<{ session: { token: string; maxAgeMs: number } }> {
+  const db = await getDb();
+  const userRow = await db.get<{ password_hash: string | null }>(
+    'SELECT password_hash FROM users WHERE id = ?',
+    [params.userId]
+  );
 
   if (!userRow) {
     throw new AuthServiceError('User account not found.', 404);
@@ -870,31 +866,32 @@ export function changeUserPassword(params: {
   const nowIso = new Date().toISOString();
   const nextHash = hashPassword(params.newPassword);
 
-  withTransaction((tx) => {
-    tx.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+  await withTransaction(async (tx) => {
+    await tx.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', [
       nextHash,
       nowIso,
-      params.userId
-    );
-    tx.prepare('DELETE FROM sessions WHERE user_id = ?').run(params.userId);
+      params.userId,
+    ]);
+    await tx.run('DELETE FROM sessions WHERE user_id = ?', [params.userId]);
   });
 
-  const session = createSessionForUser(params.userId, true);
+  const session = await createSessionForUser(params.userId, true);
   return { session };
 }
 
-export function deleteUserAccount(params: {
+export async function deleteUserAccount(params: {
   userId: string;
   confirmation: string;
   currentPassword?: string;
-}): void {
+}): Promise<void> {
   if (params.confirmation?.trim() !== 'DELETE') {
     throw new AuthServiceError('Type DELETE to permanently confirm account deletion.', 400);
   }
-  const db = getDb();
-  const userRow = db
-    .prepare('SELECT id, password_hash FROM users WHERE id = ?')
-    .get(params.userId) as { id: string; password_hash: string | null } | undefined;
+  const db = await getDb();
+  const userRow = await db.get<{ id: string; password_hash: string | null }>(
+    'SELECT id, password_hash FROM users WHERE id = ?',
+    [params.userId]
+  );
 
   if (!userRow) {
     throw new AuthServiceError('User account not found.', 404);
@@ -903,99 +900,99 @@ export function deleteUserAccount(params: {
     throw new AuthServiceError('Current password is required to delete your account.', 401);
   }
 
-  withTransaction((tx) => {
-    tx.prepare('DELETE FROM users WHERE id = ?').run(params.userId);
+  await withTransaction(async (tx) => {
+    await tx.run('DELETE FROM users WHERE id = ?', [params.userId]);
   });
 }
 
-export function addSavedLocationForUser(
+export async function addSavedLocationForUser(
   userId: string,
   loc: LocationInfo,
   makeDefault = true
-): SavedLocation[] {
-  const db = getDb();
-  const existing = db
-    .prepare(
-      `SELECT id FROM saved_locations
-       WHERE user_id = ? AND ABS(latitude - ?) < 0.01 AND ABS(longitude - ?) < 0.01`
-    )
-    .get(userId, loc.latitude, loc.longitude) as { id: string } | undefined;
+): Promise<SavedLocation[]> {
+  const db = await getDb();
+  const existing = await db.get<{ id: string }>(
+    `SELECT id FROM saved_locations
+     WHERE user_id = ? AND ABS(latitude - ?) < 0.01 AND ABS(longitude - ?) < 0.01`,
+    [userId, loc.latitude, loc.longitude]
+  );
 
   const nowIso = new Date().toISOString();
-  withTransaction((tx) => {
+  await withTransaction(async (tx) => {
     if (makeDefault) {
-      tx.prepare('UPDATE saved_locations SET is_default = 0 WHERE user_id = ?').run(userId);
-      tx.prepare('UPDATE profiles SET preferred_location_json = ?, updated_at = ? WHERE user_id = ?').run(
-        JSON.stringify(loc),
-        nowIso,
-        userId
+      await tx.run('UPDATE saved_locations SET is_default = 0 WHERE user_id = ?', [userId]);
+      await tx.run(
+        'UPDATE profiles SET preferred_location_json = ?, updated_at = ? WHERE user_id = ?',
+        [JSON.stringify(loc), nowIso, userId]
       );
     }
 
     if (existing) {
-      tx.prepare(
+      await tx.run(
         `UPDATE saved_locations
          SET name = ?, region = ?, country = ?, timezone = ?, location_source = ?, is_default = ?
-         WHERE id = ? AND user_id = ?`
-      ).run(
-        loc.name,
-        loc.region ?? null,
-        loc.country,
-        loc.timezone,
-        loc.locationSource ?? null,
-        makeDefault ? 1 : 0,
-        existing.id,
-        userId
+         WHERE id = ? AND user_id = ?`,
+        [
+          loc.name,
+          loc.region ?? null,
+          loc.country,
+          loc.timezone,
+          loc.locationSource ?? null,
+          makeDefault ? 1 : 0,
+          existing.id,
+          userId,
+        ]
       );
     } else {
-      const countRow = tx
-        .prepare('SELECT COUNT(*) AS cnt FROM saved_locations WHERE user_id = ?')
-        .get(userId) as { cnt: number };
-      if (countRow.cnt >= MAX_SAVED_LOCATIONS) {
+      const countRow = await tx.get<{ cnt: number | string }>(
+        'SELECT COUNT(*) AS cnt FROM saved_locations WHERE user_id = ?',
+        [userId]
+      );
+      if (Number(countRow?.cnt ?? 0) >= MAX_SAVED_LOCATIONS) {
         throw new AuthServiceError(`Saved location limit (${MAX_SAVED_LOCATIONS}) reached.`, 400);
       }
-      tx.prepare(
+      await tx.run(
         `INSERT INTO saved_locations
          (id, user_id, name, region, country, latitude, longitude, timezone, location_source, is_default, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      ).run(
-        `loc_${crypto.randomUUID()}`,
-        userId,
-        loc.name,
-        loc.region ?? null,
-        loc.country,
-        loc.latitude,
-        loc.longitude,
-        loc.timezone,
-        loc.locationSource ?? null,
-        makeDefault ? 1 : 0,
-        nowIso
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          `loc_${crypto.randomUUID()}`,
+          userId,
+          loc.name,
+          loc.region ?? null,
+          loc.country,
+          loc.latitude,
+          loc.longitude,
+          loc.timezone,
+          loc.locationSource ?? null,
+          makeDefault ? 1 : 0,
+          nowIso,
+        ]
       );
     }
   });
 
-  return getUserBundle(userId).savedLocations;
+  return (await getUserBundle(userId)).savedLocations;
 }
 
-export function setDefaultSavedLocationForUser(userId: string, locationId: string): {
+export async function setDefaultSavedLocationForUser(
+  userId: string,
+  locationId: string
+): Promise<{
   savedLocations: SavedLocation[];
   preferredLocation: LocationInfo;
-} {
-  const db = getDb();
-  const target = db
-    .prepare('SELECT * FROM saved_locations WHERE id = ? AND user_id = ?')
-    .get(locationId, userId) as
-    | {
-        id: string;
-        name: string;
-        region: string | null;
-        country: string;
-        latitude: number;
-        longitude: number;
-        timezone: string;
-        location_source: string | null;
-      }
-    | undefined;
+}> {
+  const db = await getDb();
+  const target = await db.get<{
+    id: string;
+    name: string;
+    region: string | null;
+    country: string;
+    latitude: number;
+    longitude: number;
+    timezone: string;
+    location_source: string | null;
+  }>('SELECT * FROM saved_locations WHERE id = ? AND user_id = ?', [locationId, userId]);
 
   if (!target) {
     throw new AuthServiceError('Saved location not found.', 404);
@@ -1005,99 +1002,105 @@ export function setDefaultSavedLocationForUser(userId: string, locationId: strin
     name: target.name,
     region: target.region ?? undefined,
     country: target.country,
-    latitude: target.latitude,
-    longitude: target.longitude,
+    latitude: Number(target.latitude),
+    longitude: Number(target.longitude),
     timezone: target.timezone,
     locationSource: (target.location_source as LocationInfo['locationSource']) ?? undefined,
   };
 
   const nowIso = new Date().toISOString();
-  withTransaction((tx) => {
-    tx.prepare('UPDATE saved_locations SET is_default = 0 WHERE user_id = ?').run(userId);
-    tx.prepare('UPDATE saved_locations SET is_default = 1 WHERE id = ? AND user_id = ?').run(
+  await withTransaction(async (tx) => {
+    await tx.run('UPDATE saved_locations SET is_default = 0 WHERE user_id = ?', [userId]);
+    await tx.run('UPDATE saved_locations SET is_default = 1 WHERE id = ? AND user_id = ?', [
       locationId,
-      userId
-    );
-    tx.prepare('UPDATE profiles SET preferred_location_json = ?, updated_at = ? WHERE user_id = ?').run(
-      JSON.stringify(preferredLocation),
-      nowIso,
-      userId
+      userId,
+    ]);
+    await tx.run(
+      'UPDATE profiles SET preferred_location_json = ?, updated_at = ? WHERE user_id = ?',
+      [JSON.stringify(preferredLocation), nowIso, userId]
     );
   });
 
   return {
-    savedLocations: getUserBundle(userId).savedLocations,
+    savedLocations: (await getUserBundle(userId)).savedLocations,
     preferredLocation,
   };
 }
 
-export function removeSavedLocationForUser(userId: string, locationId: string): SavedLocation[] {
-  const db = getDb();
-  const result = db
-    .prepare('DELETE FROM saved_locations WHERE id = ? AND user_id = ?')
-    .run(locationId, userId);
+export async function removeSavedLocationForUser(
+  userId: string,
+  locationId: string
+): Promise<SavedLocation[]> {
+  const db = await getDb();
+  const result = await db.run('DELETE FROM saved_locations WHERE id = ? AND user_id = ?', [
+    locationId,
+    userId,
+  ]);
   if (result.changes === 0) {
     throw new AuthServiceError('Saved location not found.', 404);
   }
-  return getUserBundle(userId).savedLocations;
+  return (await getUserBundle(userId)).savedLocations;
 }
 
-export function saveFamilyContextForUser(
+export async function saveFamilyContextForUser(
   userId: string,
   profile: FamilyContextProfile
-): FamilyContextProfile {
-  const db = getDb();
+): Promise<FamilyContextProfile> {
+  const db = await getDb();
   const nowIso = new Date().toISOString();
-  db.prepare(
+  await db.run(
     `INSERT INTO family_contexts (user_id, data_json, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
-  ).run(userId, JSON.stringify(profile), nowIso);
-  return getUserBundle(userId).familyContext;
+     ON CONFLICT(user_id) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`,
+    [userId, JSON.stringify(profile), nowIso]
+  );
+  return (await getUserBundle(userId)).familyContext;
 }
 
-export function addLedgerEntryForUser(
+export async function addLedgerEntryForUser(
   userId: string,
   entry: Omit<ActionLedgerEntry, 'id' | 'timestamp'>
-): ActionLedgerEntry {
-  const db = getDb();
+): Promise<ActionLedgerEntry> {
+  const db = await getDb();
   const created: ActionLedgerEntry = {
     ...entry,
     id: `act_${crypto.randomUUID()}`,
     timestamp: new Date().toISOString(),
   };
-  db.prepare(
+  await db.run(
     `INSERT INTO impact_ledger_entries
      (id, user_id, timestamp, title, category, notes, transport_comparison_json, exposure_note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    created.id,
-    userId,
-    created.timestamp,
-    created.title,
-    created.category,
-    created.notes,
-    created.transportComparison ? JSON.stringify(created.transportComparison) : null,
-    created.exposureNote
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      created.id,
+      userId,
+      created.timestamp,
+      created.title,
+      created.category,
+      created.notes,
+      created.transportComparison ? JSON.stringify(created.transportComparison) : null,
+      created.exposureNote,
+    ]
   );
   return created;
 }
 
-export function removeLedgerEntryForUser(userId: string, entryId: string): void {
-  const db = getDb();
-  const res = db
-    .prepare('DELETE FROM impact_ledger_entries WHERE id = ? AND user_id = ?')
-    .run(entryId, userId);
+export async function removeLedgerEntryForUser(userId: string, entryId: string): Promise<void> {
+  const db = await getDb();
+  const res = await db.run('DELETE FROM impact_ledger_entries WHERE id = ? AND user_id = ?', [
+    entryId,
+    userId,
+  ]);
   if (res.changes === 0) {
     throw new AuthServiceError('Impact ledger entry not found.', 404);
   }
 }
 
-export function updateModulePreferencesForUser(
+export async function updateModulePreferencesForUser(
   userId: string,
   patch: Partial<UserModulePreferences>
-): UserModulePreferences {
-  const db = getDb();
-  const current = getUserBundle(userId).modulePreferences;
+): Promise<UserModulePreferences> {
+  const db = await getDb();
+  const current = (await getUserBundle(userId)).modulePreferences;
   const next: UserModulePreferences = {
     planner: patch.planner ? { ...current.planner, ...patch.planner } : current.planner,
     simulator: patch.simulator ? { ...current.simulator, ...patch.simulator } : current.simulator,
@@ -1105,7 +1108,7 @@ export function updateModulePreferencesForUser(
   };
   const nowIso = new Date().toISOString();
 
-  db.prepare(
+  await db.run(
     `INSERT INTO user_module_preferences
      (user_id, planner_prefs_json, simulator_prefs_json, indoor_prefs_json, updated_at)
      VALUES (?, ?, ?, ?, ?)
@@ -1113,13 +1116,14 @@ export function updateModulePreferencesForUser(
        planner_prefs_json = excluded.planner_prefs_json,
        simulator_prefs_json = excluded.simulator_prefs_json,
        indoor_prefs_json = excluded.indoor_prefs_json,
-       updated_at = excluded.updated_at`
-  ).run(
-    userId,
-    JSON.stringify(next.planner),
-    JSON.stringify(next.simulator),
-    JSON.stringify(next.indoor),
-    nowIso
+       updated_at = excluded.updated_at`,
+    [
+      userId,
+      JSON.stringify(next.planner),
+      JSON.stringify(next.simulator),
+      JSON.stringify(next.indoor),
+      nowIso,
+    ]
   );
 
   return next;
@@ -1195,60 +1199,67 @@ export async function completeGoogleOAuth(code: string): Promise<{
   const isVerified = info.email_verified ? 1 : 0;
   const email = normalizeEmail(info.email);
   const fullName = info.name?.trim() || email.split('@')[0];
-  const db = getDb();
+  const db = await getDb();
   const nowIso = new Date().toISOString();
 
-  let userRow = db
-    .prepare('SELECT id FROM users WHERE google_sub = ? OR email = ?')
-    .get(googleSub, email) as { id: string } | undefined;
+  const userRow = await db.get<{ id: string }>(
+    'SELECT id FROM users WHERE google_sub = ? OR email = ?',
+    [googleSub, email]
+  );
 
   let userId: string;
   if (userRow) {
     userId = userRow.id;
-    db.prepare(
+    await db.run(
       `UPDATE users SET google_sub = COALESCE(google_sub, ?), email_verified = CASE WHEN ? = 1 THEN 1 ELSE email_verified END, updated_at = ?
-       WHERE id = ?`
-    ).run(googleSub, isVerified, nowIso, userId);
+       WHERE id = ?`,
+      [googleSub, isVerified, nowIso, userId]
+    );
   } else {
     userId = `usr_${crypto.randomUUID()}`;
-    withTransaction((tx) => {
-      tx.prepare(
+    await withTransaction(async (tx) => {
+      await tx.run(
         `INSERT INTO users (id, email, password_hash, full_name, google_sub, email_verified, created_at, updated_at)
-         VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`
-      ).run(userId, email, fullName, googleSub, isVerified, nowIso, nowIso);
+         VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`,
+        [userId, email, fullName, googleSub, isVerified, nowIso, nowIso]
+      );
 
-      tx.prepare(
+      await tx.run(
         `INSERT INTO profiles (
           user_id, display_name, avatar_data_url, preferred_location_json,
           aqi_scale, temperature_unit, wind_unit, theme_preference,
           notifications_json, privacy_json, onboarding_completed, created_at, updated_at
-        ) VALUES (?, ?, NULL, NULL, 'us_aqi', 'celsius', 'kmh', 'kinetic_light', ?, ?, 0, ?, ?)`
-      ).run(
-        userId,
-        fullName,
-        JSON.stringify(DEFAULT_NOTIFICATION_PREFERENCES),
-        JSON.stringify(DEFAULT_PRIVACY_PREFERENCES),
-        nowIso,
-        nowIso
+        ) VALUES (?, ?, NULL, NULL, 'us_aqi', 'celsius', 'kmh', 'kinetic_light', ?, ?, 0, ?, ?)`,
+        [
+          userId,
+          fullName,
+          JSON.stringify(DEFAULT_NOTIFICATION_PREFERENCES),
+          JSON.stringify(DEFAULT_PRIVACY_PREFERENCES),
+          nowIso,
+          nowIso,
+        ]
       );
 
-      tx.prepare(
-        `INSERT INTO family_contexts (user_id, data_json, updated_at) VALUES (?, ?, ?)`
-      ).run(userId, JSON.stringify(DEFAULT_FAMILY_CONTEXT), nowIso);
-
-      tx.prepare(
-        `INSERT INTO user_module_preferences (user_id, planner_prefs_json, simulator_prefs_json, indoor_prefs_json, updated_at)
-         VALUES (?, ?, ?, ?, ?)`
-      ).run(
+      await tx.run(`INSERT INTO family_contexts (user_id, data_json, updated_at) VALUES (?, ?, ?)`, [
         userId,
-        JSON.stringify(DEFAULT_MODULE_PREFERENCES.planner),
-        JSON.stringify(DEFAULT_MODULE_PREFERENCES.simulator),
-        JSON.stringify(DEFAULT_MODULE_PREFERENCES.indoor),
-        nowIso
+        JSON.stringify(DEFAULT_FAMILY_CONTEXT),
+        nowIso,
+      ]);
+
+      await tx.run(
+        `INSERT INTO user_module_preferences (user_id, planner_prefs_json, simulator_prefs_json, indoor_prefs_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)`,
+        [
+          userId,
+          JSON.stringify(DEFAULT_MODULE_PREFERENCES.planner),
+          JSON.stringify(DEFAULT_MODULE_PREFERENCES.simulator),
+          JSON.stringify(DEFAULT_MODULE_PREFERENCES.indoor),
+          nowIso,
+        ]
       );
     });
   }
 
-  const session = createSessionForUser(userId, true);
-  return { bundle: getUserBundle(userId), session };
+  const session = await createSessionForUser(userId, true);
+  return { bundle: await getUserBundle(userId), session };
 }

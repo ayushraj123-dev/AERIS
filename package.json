@@ -9,6 +9,7 @@
     "dev:client": "vite",
     "build": "vite build",
     "start": "cross-env NODE_ENV=production tsx server/index.ts",
+    "db:migrate": "tsx -e \"import './server/env.js'; import { initDatabase, resetDbForTests } from './server/db.js'; initDatabase().then(() => { console.log('Database migrations applied.'); return resetDbForTests(); }).catch((e) => { console.error('Migration failed:', e instanceof Error ? e.message : e); process.exit(1); })\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
@@ -25,6 +26,7 @@
     "framer-motion": "^14.14.0",
     "leaflet": "^1.9.4",
     "lucide-react": "^1.82.0",
+    "pg": "^8.23.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-leaflet": "^5.0.0",
@@ -38,6 +40,7 @@
     "@types/express": "^5.0.6",
     "@types/leaflet": "^1.9.23",
     "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
