@@ -230,7 +230,14 @@ export function AerisProvider({ children }: { children: React.ReactNode }) {
           savedLocations[0] ??
           null;
         if (preferred) {
-          setLocationState(preferred);
+          setLocationState((prev) =>
+            prev &&
+            Math.abs(prev.latitude - preferred.latitude) < 0.0005 &&
+            Math.abs(prev.longitude - preferred.longitude) < 0.0005 &&
+            prev.name === preferred.name
+              ? prev
+              : preferred
+          );
         }
       } else {
         setLocationState(loadStoredLocation());
@@ -317,6 +324,8 @@ export function AerisProvider({ children }: { children: React.ReactNode }) {
     [user, saveUserModulePreferences]
   );
 
+  const lastAutoFetchKeyRef = useRef<string | null>(null);
+
   const refreshSnapshot = useCallback(async () => {
     if (!location) return;
     setLoadingSnapshot(true);
@@ -348,9 +357,14 @@ export function AerisProvider({ children }: { children: React.ReactNode }) {
   }, [location]);
 
   useEffect(() => {
-    if (location) {
-      void refreshSnapshot();
+    if (!location) {
+      lastAutoFetchKeyRef.current = null;
+      return;
     }
+    const coordKey = `${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`;
+    if (lastAutoFetchKeyRef.current === coordKey) return;
+    lastAutoFetchKeyRef.current = coordKey;
+    void refreshSnapshot();
   }, [location, refreshSnapshot]);
 
   const structuredContext = useMemo(() => {

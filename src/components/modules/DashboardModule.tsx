@@ -197,8 +197,8 @@ export function DashboardModule() {
 
   return (
     <StaggerSection className="space-y-6">
-      {/* Fallback Warning Banner */}
-      {snapshot.isFallbackSample && (
+      {/* Fallback / Partial-Live / Stale-Cache Warning Banner */}
+      {snapshot.isFallbackSample ? (
         <StaggerItem>
           <div className="rounded-2xl border border-[#F59E0B]/45 bg-[#FEF3C7] px-4 py-3 flex items-start gap-3">
             <AlertTriangle className="h-5 w-5 text-[#D97706] shrink-0 mt-0.5" />
@@ -209,7 +209,17 @@ export function DashboardModule() {
             </div>
           </div>
         </StaggerItem>
-      )}
+      ) : snapshot.fallbackReason ? (
+        <StaggerItem>
+          <div className="rounded-2xl border border-[#0EA5E9]/40 bg-[#E0F2FE] px-4 py-3 flex items-start gap-3">
+            <Info className="h-5 w-5 text-[#0284C7] shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm text-[#075985]">
+              <span className="font-semibold">Upstream Telemetry Notice:</span>{' '}
+              {snapshot.fallbackReason}
+            </div>
+          </div>
+        </StaggerItem>
+      ) : null}
 
       {/* Kinetic Atmospheric Hero with Orbital AQI Gauge */}
       <StaggerItem>

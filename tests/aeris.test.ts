@@ -3,9 +3,11 @@ import {
   buildSampleSnapshot,
   categorizeUsAqi,
   fetchAirQualitySnapshot,
+  fetchMapGridByViewport,
   formatOffsetIso,
   haversineKm,
   PRESET_LOCATIONS,
+  resetAirQualityCachesForTests,
 } from '../server/services/airQualityService';
 import {
   buildDeterministicPlanner,
@@ -976,4 +978,108 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(1);
     })
   );
+});
+
+describe('AERIS Environmental Pipeline Caching, Deduplication & 429 Resilience', () => {
+  it('deduplicates concurrent snapshot requests, serves fresh cache, and preserves live WAQI on Open-Meteo 429', async () => {
+    resetAirQualityCachesForTests();
+    const prevFetch = globalThis.fetch;
+    const prevWaqi = process.env.WAQI_API_TOKEN;
+    process.env.WAQI_API_TOKEN = 'test-waqi-token';
+
+    let aqCalls = 0;
+    let simulateAq429 = false;
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('air-quality-api.open-meteo.com')) {
+        aqCalls += 1;
+        if (simulateAq429) {
+          return new Response('Rate limited', { status: 429, headers: { 'Retry-After': '60' } });
+        }
+        return new Response(
+          JSON.stringify({
+            timezone: 'Asia/Kolkata',
+            utc_offset_seconds: 19800,
+            current: { time: '2026-11-29T04:00', us_aqi: 155, european_aqi: 74, pm2_5: 68.1, pm10: 112 },
+            hourly: { time: ['2026-11-29T04:00'], us_aqi: [155], pm2_5: [68.1], pm10: [112] },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api.open-meteo.com')) {
+        return new Response(
+          JSON.stringify({
+            utc_offset_seconds: 19800,
+            current: { time: '2026-11-29T04:00', temperature_2m: 15.2, relative_humidity_2m: 64, wind_speed_10m: 7.5 },
+            hourly: { wind_speed_10m: [7.5] },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('api.waqi.info')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            data: {
+              idx: 2554,
+              aqi: 172,
+              city: { name: 'Mandir Marg, Delhi', geo: [28.636, 77.201] },
+              time: { iso: '2026-11-29T04:00:00+05:30' },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      // 1) Concurrent identical calls deduplicate into 1 upstream AQ fetch
+      const [s1, s2] = await Promise.all([
+        fetchAirQualitySnapshot(PRESET_LOCATIONS[0]),
+        fetchAirQualitySnapshot(PRESET_LOCATIONS[0]),
+      ]);
+      expect(aqCalls).toBe(1);
+      expect(s1.primaryProvenance).toBe('measured');
+      expect(s2.airQuality.usAqi).toBe(172);
+
+      // 2) Sequential call within 10-min fresh TTL hits cache (still 1 upstream call)
+      const s3 = await fetchAirQualitySnapshot(PRESET_LOCATIONS[0]);
+      expect(aqCalls).toBe(1);
+      expect(s3.airQuality.usAqi).toBe(172);
+
+      // 3) Uncached location when Open-Meteo AQ returns 429 -> preserves live WAQI ground station & Weather!
+      simulateAq429 = true;
+      const nearbyDelhi = {
+        ...PRESET_LOCATIONS[0],
+        latitude: 28.64,
+        longitude: 77.21,
+      };
+      const partial = await fetchAirQualitySnapshot(nearbyDelhi);
+      expect(partial.isFallbackSample).toBe(false);
+      expect(partial.primaryProvenance).toBe('measured');
+      expect(partial.airQuality.usAqi).toBe(172);
+      expect(partial.fallbackReason).toContain('HTTP 429');
+      expect(partial.weather.temperatureC).toBe(15.2);
+
+      // 4) Map grid under Open-Meteo AQ 429 preserves live Weather wind vectors without falling back to sample
+      const grid = await fetchMapGridByViewport({
+        north: 28.8,
+        south: 28.4,
+        east: 77.4,
+        west: 77.0,
+        zoom: 10,
+      });
+      expect(grid.isFallback).toBe(false);
+      expect(grid.provenance).toBe('modeled');
+      expect(grid.points[0].windSpeedKmh).toBe(7.5);
+      expect(grid.points[0].usAqi).toBeNull();
+    } finally {
+      globalThis.fetch = prevFetch;
+      resetAirQualityCachesForTests();
+      if (prevWaqi !== undefined) process.env.WAQI_API_TOKEN = prevWaqi;
+      else delete process.env.WAQI_API_TOKEN;
+    }
+  });
 });
