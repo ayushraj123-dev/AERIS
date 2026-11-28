@@ -1,0 +1,58 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+  --font-display: "Plus Jakarta Sans", "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --aeris-bg: #070b12;
+  --aeris-surface: #0d1420;
+  --aeris-surface-elevated: #131c2b;
+  --aeris-border: rgba(148, 163, 184, 0.14);
+  --aeris-mint: #34d399;
+  --aeris-teal: #14b8a6;
+}
+
+body {
+  background-color: var(--aeris-bg);
+  background-image:
+    radial-gradient(ellipse 80% 50% at 15% -10%, rgba(20, 184, 166, 0.12), transparent),
+    radial-gradient(ellipse 60% 40% at 85% 0%, rgba(52, 211, 153, 0.07), transparent);
+  min-height: 100vh;
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #070b12;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(45, 212, 191, 0.45);
+}
+
+/* Dark slate styling for OpenStreetMap tiles while preserving attribution & labels */
+.aeris-dark-tiles {
+  filter: brightness(0.82) invert(1) contrast(1.08) hue-rotate(195deg) saturate(0.75);
+}
+.leaflet-container {
+  background: #070b12;
+  font-family: var(--font-sans);
+}
+.leaflet-control-attribution {
+  background: rgba(7, 11, 18, 0.82) !important;
+  color: #94a3b8 !important;
+  font-size: 10px !important;
+}
+.leaflet-control-attribution a {
+  color: #2dd4bf !important;
+}
