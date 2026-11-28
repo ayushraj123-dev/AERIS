@@ -453,4 +453,70 @@ describe('AERIS Authentication, Profiles, Routing & Data Isolation', () => {
     );
     expect(Number(leftoverLedger?.cnt ?? 0)).toBe(0);
   });
+
+  it('allows same-origin Render requests and configured CORS origins without 500 errors while blocking untrusted cross-origins', async () => {
+    const prevRender = process.env.RENDER_EXTERNAL_URL;
+    const prevAppUrl = process.env.APP_BASE_URL;
+    const prevCors = process.env.CORS_ORIGIN;
+    process.env.RENDER_EXTERNAL_URL = 'https://aeris-inm2.onrender.com/';
+    process.env.APP_BASE_URL = 'https://custom-aeris.example.com/';
+    process.env.CORS_ORIGIN = 'https://preview1.example.com/, https://preview2.example.com';
+
+    const corsApp = createApp();
+    let corsServer!: http.Server;
+    const corsBase = await new Promise<string>((resolve) => {
+      corsServer = corsApp.listen(0, '127.0.0.1', () => {
+        const addr = corsServer.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 3090;
+        resolve(`http://127.0.0.1:${port}`);
+      });
+    });
+
+    try {
+      // 1) Same-origin browser request (host matches Origin) even without env vars
+      const sameOriginRes = await fetch(`${corsBase}/api/auth/session`, {
+        headers: {
+          Origin: 'https://any-deployed-host.onrender.com',
+          'X-Forwarded-Host': 'any-deployed-host.onrender.com',
+        },
+      });
+      expect(sameOriginRes.status).toBe(200);
+      expect(sameOriginRes.headers.get('access-control-allow-origin')).toBe(
+        'https://any-deployed-host.onrender.com'
+      );
+      expect(sameOriginRes.headers.get('access-control-allow-credentials')).toBe('true');
+
+      // 2) Configured RENDER_EXTERNAL_URL & CORS_ORIGIN with trailing slashes normalized
+      const renderRes = await fetch(`${corsBase}/api/health`, {
+        headers: { Origin: 'https://aeris-inm2.onrender.com' },
+      });
+      expect(renderRes.status).toBe(200);
+      expect(renderRes.headers.get('access-control-allow-origin')).toBe(
+        'https://aeris-inm2.onrender.com'
+      );
+
+      const commaOriginRes = await fetch(`${corsBase}/api/health`, {
+        headers: { Origin: 'https://preview2.example.com' },
+      });
+      expect(commaOriginRes.status).toBe(200);
+      expect(commaOriginRes.headers.get('access-control-allow-origin')).toBe(
+        'https://preview2.example.com'
+      );
+
+      // 3) Untrusted cross-origin does NOT receive Access-Control-Allow-Origin and does NOT 500
+      const evilRes = await fetch(`${corsBase}/api/health`, {
+        headers: { Origin: 'https://evil-site.example' },
+      });
+      expect(evilRes.status).toBe(200);
+      expect(evilRes.headers.get('access-control-allow-origin')).toBeNull();
+    } finally {
+      await new Promise<void>((resolve) => corsServer.close(() => resolve()));
+      if (prevRender !== undefined) process.env.RENDER_EXTERNAL_URL = prevRender;
+      else delete process.env.RENDER_EXTERNAL_URL;
+      if (prevAppUrl !== undefined) process.env.APP_BASE_URL = prevAppUrl;
+      else delete process.env.APP_BASE_URL;
+      if (prevCors !== undefined) process.env.CORS_ORIGIN = prevCors;
+      else delete process.env.CORS_ORIGIN;
+    }
+  });
 });

@@ -80,36 +80,64 @@ import { DEFAULT_FAMILY_CONTEXT } from '../shared/defaults.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export function createApp() {
-  const app = express();
-  app.set('trust proxy', 1);
-
+export function buildAllowedOrigins(): Set<string> {
   const allowedOrigins = new Set<string>([
     'http://localhost:5173',
     'http://127.0.0.1:5173',
     'http://localhost:3001',
     'http://127.0.0.1:3001',
   ]);
-  if (process.env.APP_BASE_URL?.trim()) {
-    allowedOrigins.add(process.env.APP_BASE_URL.trim().replace(/\/+$/, ''));
-  }
-  if (process.env.CORS_ORIGIN?.trim()) {
-    for (const origin of process.env.CORS_ORIGIN.split(',')) {
-      const cleaned = origin.trim().replace(/\/+$/, '');
-      if (cleaned) allowedOrigins.add(cleaned);
+  const envCandidates = [
+    process.env.APP_BASE_URL,
+    process.env.RENDER_EXTERNAL_URL,
+    ...(process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : []),
+  ];
+  for (const raw of envCandidates) {
+    const cleaned = raw?.trim().replace(/\/+$/, '');
+    if (!cleaned) continue;
+    try {
+      allowedOrigins.add(new URL(cleaned).origin);
+    } catch {
+      allowedOrigins.add(cleaned);
     }
   }
+  return allowedOrigins;
+}
+
+export function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const allowedOrigins = buildAllowedOrigins();
 
   app.use(
-    cors({
-      origin: (origin, callback) => {
-        if (!origin || allowedOrigins.has(origin.replace(/\/+$/, ''))) {
-          callback(null, true);
-          return;
-        }
-        callback(new Error('Origin not allowed by CORS policy'));
-      },
-      credentials: true,
+    '/api',
+    cors((req, callback) => {
+      const rawOrigin = Array.isArray(req.headers.origin)
+        ? req.headers.origin[0]
+        : req.headers.origin;
+      const originHeader = rawOrigin?.trim().replace(/\/+$/, '');
+      if (!originHeader) {
+        callback(null, { origin: false, credentials: true });
+        return;
+      }
+
+      const rawForwardedHost = Array.isArray(req.headers['x-forwarded-host'])
+        ? req.headers['x-forwarded-host'][0]
+        : req.headers['x-forwarded-host'];
+      const forwardedHost = rawForwardedHost?.split(',')[0]?.trim();
+      const rawHost = Array.isArray(req.headers.host) ? req.headers.host[0] : req.headers.host;
+      const host = forwardedHost || rawHost?.trim();
+      const isSameOrigin =
+        Boolean(host) &&
+        (originHeader === `https://${host}` || originHeader === `http://${host}`);
+
+      if (isSameOrigin || allowedOrigins.has(originHeader)) {
+        callback(null, { origin: true, credentials: true });
+        return;
+      }
+
+      callback(null, { origin: false, credentials: true });
     })
   );
 

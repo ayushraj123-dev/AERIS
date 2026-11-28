@@ -6,6 +6,7 @@ import { AerisProvider, useAeris } from '@/context/AerisContext';
 import { LayoutShell } from '@/components/LayoutShell';
 import { LocationOnboarding } from '@/components/LocationOnboarding';
 import { AtmosphericCanvas } from '@/components/AtmosphericCanvas';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import {
   ForgotPasswordView,
   ResetPasswordView,
@@ -278,12 +279,14 @@ function AerisRoot() {
 
 export default function App() {
   return (
-    <MotionConfig reducedMotion="user">
-      <AuthProvider>
-        <AerisProvider>
-          <AerisRoot />
-        </AerisProvider>
-      </AuthProvider>
-    </MotionConfig>
+    <ErrorBoundary>
+      <MotionConfig reducedMotion="user">
+        <AuthProvider>
+          <AerisProvider>
+            <AerisRoot />
+          </AerisProvider>
+        </AuthProvider>
+      </MotionConfig>
+    </ErrorBoundary>
   );
 }
