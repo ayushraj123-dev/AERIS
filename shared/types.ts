@@ -301,6 +301,7 @@ export interface AIRecommendationOutput {
   assumptions: string[];
   generatedBy: 'llm' | 'deterministic_fallback';
   modelName?: string;
+  aiAvailabilityNote?: string;
   generatedAt: string;
 }
 
@@ -447,7 +448,7 @@ export interface ProviderTelemetry {
   displayName: string;
   dataType: 'measured_station' | 'modeled_air_quality' | 'weather' | 'historical_context' | 'radar';
   configured: boolean;
-  availability: 'healthy' | 'degraded' | 'rate_limited' | 'circuit_open' | 'unconfigured';
+  availability: 'healthy' | 'degraded' | 'rate_limited' | 'circuit_open' | 'unconfigured' | 'untested';
   circuitState: 'closed' | 'open' | 'half_open';
   circuitOpenUntil: string | null;
   cooldownUntil: string | null;

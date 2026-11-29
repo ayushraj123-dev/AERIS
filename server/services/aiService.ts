@@ -7,7 +7,7 @@ import type {
   StructuredAIContext,
 } from '../../shared/types.js';
 
-export type AiProviderId = 'gemini' | 'openai';
+export type AiProviderId = 'gemini' | 'openai' | 'free_compat';
 export type ProviderFailureKind =
   | 'rate_limit'
   | 'quota_exhausted'
@@ -27,6 +27,7 @@ const BASE_BACKOFF_MS = 350;
 const MAX_RETRY_WAIT_MS = 8_000;
 const TRANSIENT_COOLDOWN_MS = 45_000;
 const PERMANENT_COOLDOWN_MS = 180_000;
+const QUOTA_EXHAUSTED_COOLDOWN_MS = 15 * 60_000;
 const TRANSIENT_FAILURE_THRESHOLD = 2;
 const CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHE_ENTRIES = 100;
@@ -89,6 +90,14 @@ function createEmptyHealth(): Record<AiProviderId, ProviderHealthState> {
       totalRequests: 0,
       totalFailures: 0,
     },
+    free_compat: {
+      consecutiveFailures: 0,
+      lastFailureAt: null,
+      cooldownUntil: 0,
+      lastErrorKind: null,
+      totalRequests: 0,
+      totalFailures: 0,
+    },
   };
 }
 
@@ -117,16 +126,20 @@ export function setAiResilienceHooksForTests(overrides?: Partial<AiResilienceHoo
 /**
  * Resolves configured Gemini and OpenAI model identifiers.
  */
-export function getConfiguredAiModels(): Record<AiProviderId, string> {
+export function getConfiguredAiModels(): { gemini: string; openai: string; free_compat?: string } {
+  const freeModel = process.env.FREE_AI_MODEL?.trim();
   return {
     gemini: process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL,
     openai: process.env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL,
+    ...(freeModel ? { free_compat: freeModel } : {}),
   };
 }
 
 function getProviderOrder(): AiProviderId[] {
   const pref = process.env.AI_PRIMARY_PROVIDER?.trim().toLowerCase();
-  return pref === 'openai' ? ['openai', 'gemini'] : ['gemini', 'openai'];
+  if (pref === 'openai') return ['openai', 'gemini', 'free_compat'];
+  if (pref === 'free_compat') return ['free_compat', 'gemini', 'openai'];
+  return ['gemini', 'free_compat', 'openai'];
 }
 
 function getRequestTimeoutMs(): number {
@@ -138,8 +151,13 @@ function getRequestTimeoutMs(): number {
 }
 
 function hasProviderKey(provider: AiProviderId): boolean {
-  const raw = provider === 'gemini' ? process.env.GEMINI_API_KEY : process.env.OPENAI_API_KEY;
-  return Boolean(raw?.trim());
+  if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
+  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
+  return Boolean(
+    process.env.FREE_AI_API_KEY?.trim() &&
+      process.env.FREE_AI_BASE_URL?.trim() &&
+      process.env.FREE_AI_MODEL?.trim()
+  );
 }
 
 /**
@@ -151,14 +169,27 @@ export function getAiProviderStatus() {
   const models = getConfiguredAiModels();
   const geminiConfigured = hasProviderKey('gemini');
   const openaiConfigured = hasProviderKey('openai');
+  const freeCompatConfigured = hasProviderKey('free_compat');
 
   const formatHealth = (provider: AiProviderId, configured: boolean) => {
     const state = providerHealth[provider];
     const inCooldown = state.cooldownUntil > now;
+    let status: 'unconfigured' | 'quota_exhausted' | 'degraded_cooldown' | 'degraded' | 'healthy' =
+      'healthy';
+    if (!configured) {
+      status = 'unconfigured';
+    } else if (inCooldown) {
+      status = 'degraded_cooldown';
+    } else if (state.lastErrorKind === 'quota_exhausted') {
+      status = 'quota_exhausted';
+    } else if (state.consecutiveFailures >= TRANSIENT_FAILURE_THRESHOLD) {
+      status = 'degraded';
+    }
+
     return {
       configured,
-      model: models[provider],
-      status: !configured ? 'unconfigured' : inCooldown ? 'degraded_cooldown' : 'healthy',
+      model: models[provider] ?? 'unconfigured',
+      status,
       cooldownRemainingMs: inCooldown ? state.cooldownUntil - now : 0,
       consecutiveFailures: state.consecutiveFailures,
       lastErrorKind: state.lastErrorKind,
@@ -167,18 +198,28 @@ export function getAiProviderStatus() {
     };
   };
 
-  const effectiveMode =
-    order.find((p) => (p === 'gemini' ? geminiConfigured : openaiConfigured)) ?? 'deterministic_fallback';
+  const healthByProvider: Record<AiProviderId, ReturnType<typeof formatHealth>> = {
+    gemini: formatHealth('gemini', geminiConfigured),
+    openai: formatHealth('openai', openaiConfigured),
+    free_compat: formatHealth('free_compat', freeCompatConfigured),
+  };
+
+  const healthyConfigured = order.find((p) => healthByProvider[p].status === 'healthy');
+  const anyConfigured = order.some((p) => healthByProvider[p].configured);
+  const effectiveMode = healthyConfigured ?? 'deterministic_fallback';
+  const overallStatus: 'healthy' | 'degraded' | 'unavailable' = healthyConfigured
+    ? 'healthy'
+    : anyConfigured
+    ? 'degraded'
+    : 'unavailable';
 
   return {
     primaryProvider: order[0],
     fallbackProvider: order[1],
     effectiveMode,
+    overallStatus,
     models,
-    providers: {
-      gemini: formatHealth('gemini', geminiConfigured),
-      openai: formatHealth('openai', openaiConfigured),
-    },
+    providers: healthByProvider,
   };
 }
 
@@ -190,6 +231,7 @@ export function redactSecrets(input: string): string {
   const secrets = [
     process.env.GEMINI_API_KEY,
     process.env.OPENAI_API_KEY,
+    process.env.FREE_AI_API_KEY,
     process.env.WAQI_API_TOKEN,
     process.env.OPENAQ_API_KEY,
   ];
@@ -252,7 +294,8 @@ function classifyHttpFailure(
   retryAfterMs: number | null
 ): ProviderCallError {
   const lower = bodyText.toLowerCase();
-  const label = provider === 'gemini' ? 'Gemini' : 'OpenAI';
+  const label =
+    provider === 'gemini' ? 'Gemini' : provider === 'openai' ? 'OpenAI' : 'Free AI Provider';
 
   if (status === 401 || status === 403) {
     return new ProviderCallError({
@@ -269,6 +312,12 @@ function classifyHttpFailure(
       lower.includes('insufficient_quota') ||
       lower.includes('credit_balance_exhausted') ||
       lower.includes('quota exceeded') ||
+      lower.includes('exceeded your current quota') ||
+      lower.includes('perday') ||
+      lower.includes('per_day') ||
+      lower.includes('requestsperday') ||
+      lower.includes('limit: 0') ||
+      (lower.includes('resource_exhausted') && lower.includes('quota')) ||
       lower.includes('billing');
     if (isQuotaExhausted) {
       return new ProviderCallError({
@@ -367,7 +416,9 @@ function recordProviderFailure(provider: AiProviderId, err: ProviderCallError, n
   state.lastErrorKind = err.kind;
 
   if (err.tripCircuitImmediately) {
-    state.cooldownUntil = now + PERMANENT_COOLDOWN_MS;
+    const baseCooldown =
+      err.kind === 'quota_exhausted' ? QUOTA_EXHAUSTED_COOLDOWN_MS : PERMANENT_COOLDOWN_MS;
+    state.cooldownUntil = now + Math.max(baseCooldown, err.retryAfterMs ?? 0);
     return;
   }
 
@@ -540,6 +591,53 @@ async function callOpenAiJson(
   return { text, model, provider: 'openai' };
 }
 
+async function callFreeCompatJson(
+  prompt: string,
+  maxOutputTokens = 1400
+): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
+  const apiKey = process.env.FREE_AI_API_KEY?.trim();
+  const baseUrl = process.env.FREE_AI_BASE_URL?.trim().replace(/\/+$/, '');
+  const model = process.env.FREE_AI_MODEL?.trim();
+  if (!apiKey || !baseUrl || !model) return null;
+
+  const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model,
+      temperature: 0.3,
+      max_tokens: maxOutputTokens,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: prompt },
+      ],
+    }),
+  });
+
+  if (!res.ok) {
+    const bodyText = await res.text().catch(() => '');
+    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'), hooks.now());
+    throw classifyHttpFailure('free_compat', res.status, bodyText, retryAfterMs);
+  }
+
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string | null } }>;
+  };
+  const text = json.choices?.[0]?.message?.content?.trim();
+  if (!text) {
+    throw new ProviderCallError({
+      message: 'Empty response from free AI provider',
+      kind: 'empty_response',
+      retryable: true,
+    });
+  }
+  return { text, model, provider: 'free_compat' };
+}
+
 async function callProviderWithRetries(
   provider: AiProviderId,
   prompt: string,
@@ -553,7 +651,9 @@ async function callProviderWithRetries(
       const result =
         provider === 'gemini'
           ? await callGeminiJson(prompt, maxOutputTokens)
-          : await callOpenAiJson(prompt, maxOutputTokens);
+          : provider === 'openai'
+          ? await callOpenAiJson(prompt, maxOutputTokens)
+          : await callFreeCompatJson(prompt, maxOutputTokens);
       if (result) {
         recordProviderSuccess(provider);
       }
@@ -677,6 +777,21 @@ export function buildDeterministicRecommendation(ctx: StructuredAIContext): AIRe
   };
 }
 
+function buildAiAvailabilityNote(): string {
+  const status = getAiProviderStatus();
+  const primary = status.providers[status.primaryProvider];
+  if (!primary?.configured) {
+    return 'Live AI inference is unconfigured; displaying deterministic EPA/WHO guidance.';
+  }
+  if (primary.status === 'quota_exhausted' || primary.lastErrorKind === 'quota_exhausted') {
+    return 'Live AI quota is currently exhausted; displaying deterministic EPA/WHO guidance.';
+  }
+  if (primary.status === 'degraded_cooldown' || primary.status === 'degraded') {
+    return 'Live AI provider is temporarily in cooldown; displaying deterministic EPA/WHO guidance.';
+  }
+  return 'Live AI provider temporarily unavailable; displaying deterministic EPA/WHO guidance.';
+}
+
 export async function generateRecommendation(ctx: StructuredAIContext): Promise<AIRecommendationOutput> {
   const compactCtx = compactContextForLlm(ctx);
   const cacheKey = hashKey({
@@ -712,7 +827,10 @@ ${JSON.stringify(compactCtx)}`;
 
     const llmResult = await invokeLlmJson(prompt, 4096);
     if (!llmResult) {
-      return buildDeterministicRecommendation(ctx);
+      return {
+        ...buildDeterministicRecommendation(ctx),
+        aiAvailabilityNote: buildAiAvailabilityNote(),
+      };
     }
 
     try {

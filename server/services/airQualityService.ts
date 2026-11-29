@@ -740,8 +740,8 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
             waqiToken
           )}`,
           parse: async (res) => {
-            const json = await res.json();
-            return { data: json };
+            const json = (await res.json()) as { data?: { time?: { iso?: string } } };
+            return { data: json, observationTime: json?.data?.time?.iso ?? null };
           },
         });
         return parseWaqiStationFusion(raw, location);
@@ -764,7 +764,15 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           dedupeKey: oaKey,
           url: `https://api.openaq.org/v3/locations?coordinates=${location.latitude},${location.longitude}&radius=25000&limit=5`,
           headers: { 'X-API-Key': openaqKey },
-          parse: async (res) => ({ data: await res.json() }),
+          parse: async (res) => {
+            const json = (await res.json()) as {
+              results?: Array<{ datetimeLast?: { utc?: string } }>;
+            };
+            return {
+              data: json,
+              observationTime: json?.results?.[0]?.datetimeLast?.utc ?? null,
+            };
+          },
         });
         await writeCompliantCache({
           provider: 'openaq',

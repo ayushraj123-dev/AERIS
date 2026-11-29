@@ -179,10 +179,18 @@ export async function fetchXkdrStationDetail(
       return { station: null, error: 'xKDR station not found.' };
     }
 
+    const endDate = base.timestamp ? base.timestamp.slice(0, 10) : '2026-11-24';
+    const endMs = Date.parse(endDate);
+    const startDate = Number.isFinite(endMs)
+      ? new Date(endMs - 14 * 86_400_000).toISOString().slice(0, 10)
+      : '2026-11-10';
+
     const measurements = await executeProviderFetch<XkdrRawMeasurement[]>({
       provider: 'xkdr',
       dedupeKey: `${cacheKey}_${coordCacheKey(base.latitude, base.longitude)}`,
-      url: `${XKDR_BASE_URL}/measurements?station_id=${encodeURIComponent(stationId)}&limit=50`,
+      url: `${XKDR_BASE_URL}/measurements?station_id=${encodeURIComponent(
+        stationId
+      )}&start=${startDate}&end=${endDate}&agg=hourly&limit=50`,
       headers: { Authorization: `Bearer ${getXkdrApiKey()}` },
       parse: async (res) => {
         const json = (await res.json()) as unknown;

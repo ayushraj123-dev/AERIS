@@ -679,6 +679,12 @@ export async function getProvidersStatus(): Promise<ProvidersStatusResponse> {
         availability = 'circuit_open';
       } else if (state.lastErrorCategory && state.consecutiveFailures > 0) {
         availability = 'degraded';
+      } else if (
+        state.totalRequests === 0 &&
+        state.cacheHits === 0 &&
+        state.staleCacheHits === 0
+      ) {
+        availability = 'untested';
       }
 
       return {

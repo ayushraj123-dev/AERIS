@@ -10,11 +10,18 @@ import { fetchGroundStationsByBounds } from '../server/services/groundStationSer
 import {
   canAttemptProvider,
   executeProviderFetch,
+  getProvidersStatus,
   parseRetryAfterMs,
   readCompliantCache,
   resetProviderOrchestratorForTests,
   writeCompliantCache,
 } from '../server/services/providerOrchestrator.js';
+import {
+  generateRecommendation,
+  getAiProviderStatus,
+  resetAiServiceState,
+} from '../server/services/aiService.js';
+import { fetchRainViewerMetadata } from '../server/services/radarService.js';
 import {
   normalizeXkdrStation,
   normalizeXkdrTimestamp,
@@ -373,5 +380,142 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
   it('parses Retry-After seconds cleanly', () => {
     expect(parseRetryAfterMs('45', 60_000)).toBe(45_000);
     expect(parseRetryAfterMs(null, 60_000)).toBe(60_000);
+  });
+
+  it('distinguishes untested vs healthy providers and tracks RainViewer metadata', async () => {
+    const initial = await getProvidersStatus();
+    const rvBefore = initial.providers.find((p) => p.provider === 'rainviewer');
+    expect(rvBefore?.availability).toBe('untested');
+
+    globalThis.fetch = (async (input: string | URL) => {
+      if (String(input).includes('rainviewer.com')) {
+        return new Response(
+          JSON.stringify({
+            host: 'https://tilecache.rainviewer.com',
+            radar: { past: [{ time: 1795925400, path: '/v2/radar/1795925400' }] },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    const meta = await fetchRainViewerMetadata();
+    expect(meta.available).toBe(true);
+    const after = await getProvidersStatus();
+    const rvAfter = after.providers.find((p) => p.provider === 'rainviewer');
+    expect(rvAfter?.availability).toBe('healthy');
+    expect(rvAfter?.lastObservationTime).toBe(meta.radarTime);
+  });
+
+  it('distinguishes Gemini quota_exhausted, avoids retrying it, and separates AI vs environmental health in /api/health', async () => {
+    resetAiServiceState();
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevOpenAi = process.env.OPENAI_API_KEY;
+    process.env.GEMINI_API_KEY = 'test-gemini-quota-key';
+    process.env.OPENAI_API_KEY = '';
+
+    let geminiCalls = 0;
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('http://127.0.0.1:')) return originalFetch(input, init);
+      if (url.includes('generativelanguage.googleapis.com')) {
+        geminiCalls += 1;
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message: 'You exceeded your current quota, please check your plan and billing details.',
+            },
+          }),
+          { status: 429 }
+        );
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    const ctx = {
+      location: PRESET_LOCATIONS[0],
+      environmentalData: {
+        usAqi: 180,
+        category: 'Unhealthy' as const,
+        pm25: 110,
+        pm10: 140,
+        no2: 35,
+        o3: 40,
+        temperatureC: 16,
+        humidityPct: 75,
+        windSpeedKmh: 5,
+        primaryProvenance: 'measured' as const,
+        source: 'WAQI',
+        next12hPeakAqi: 190,
+        next12hLowestAqi: 150,
+      },
+      dataTimestamps: {
+        observationTime: '2026-11-29T04:00:00+05:30',
+        fetchedAt: '2026-11-29T04:05:00Z',
+      },
+      userSchedule: {
+        morningCommuteWindow: '08:00-09:00',
+        schoolOrCareWindow: '08:30-14:30',
+        outdoorExerciseWindow: '06:30-07:30',
+        eveningReturnWindow: '17:30-19:00',
+      },
+      userPreferences: {
+        commuteMode: 'public_transit' as const,
+        commuteDistanceKm: 10,
+        activityPreferences: ['walking'],
+        sensitivities: ['none' as const],
+        notes: '',
+      },
+      availableResources: {
+        budgetConstraint: 'low' as const,
+        equipment: {
+          hepaPurifiers: 0,
+          hasMerv13Hvac: false,
+          hasCorsiRosenthalBox: false,
+          hasIndoorPmMonitor: false,
+          hasWindowSeals: false,
+          hasKitchenExhaust: false,
+        },
+      },
+    };
+
+    try {
+      const rec = await generateRecommendation(ctx);
+      expect(geminiCalls).toBe(1); // Must not retry permanent quota_exhausted
+      expect(rec.generatedBy).toBe('deterministic_fallback');
+      expect(rec.aiAvailabilityNote).toContain('quota');
+
+      const aiStatus = getAiProviderStatus();
+      expect(aiStatus.providers.gemini.status).toBe('degraded_cooldown');
+      expect(aiStatus.providers.gemini.lastErrorKind).toBe('quota_exhausted');
+      expect(aiStatus.effectiveMode).toBe('deterministic_fallback');
+      expect(aiStatus.overallStatus).toBe('degraded');
+
+      await withServer(async (baseUrl) => {
+        const healthRes = await fetch(`${baseUrl}/api/health`);
+        expect(healthRes.status).toBe(200);
+        const healthText = await healthRes.text();
+        expect(healthText).not.toContain('test-gemini-quota-key');
+        const health = JSON.parse(healthText) as {
+          status: string;
+          productStatus: string;
+          aiStatus: string;
+          aiMode: string;
+        };
+        expect(health.productStatus).toBe('degraded');
+        expect(health.status).toBe('degraded');
+        expect(health.aiStatus).toBe('degraded');
+        expect(health.aiMode).toBe('deterministic_fallback');
+      });
+    } finally {
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevOpenAi;
+      resetAiServiceState();
+    }
   });
 });

@@ -197,14 +197,40 @@ export function createApp() {
     }
   }
 
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
     const aiStatus = getAiProviderStatus();
     const envDiag = getEnvDiagnostics();
+    const envProviders = await getProvidersStatus().catch(() => null);
+    const environmentalStatus = envProviders?.overallStatus ?? 'degraded';
+    const aiOverallStatus = aiStatus.overallStatus;
+    const productStatus =
+      environmentalStatus === 'unavailable'
+        ? 'unavailable'
+        : environmentalStatus === 'degraded' || aiOverallStatus !== 'healthy'
+        ? 'degraded'
+        : 'healthy';
+
     res.json({
-      status: 'ok',
+      status: productStatus === 'healthy' ? 'ok' : productStatus,
+      productStatus,
+      environmentalStatus,
+      aiStatus: aiOverallStatus,
       service: 'aeris-api',
       aiMode: aiStatus.effectiveMode,
       ai: aiStatus,
+      environmental: envProviders
+        ? {
+            overallStatus: envProviders.overallStatus,
+            cacheStats: envProviders.cacheStats,
+            providers: envProviders.providers.map((p) => ({
+              provider: p.provider,
+              configured: p.configured,
+              availability: p.availability,
+              lastSuccessAt: p.lastSuccessAt,
+              lastObservationTime: p.lastObservationTime,
+            })),
+          }
+        : null,
       database: {
         dialect: getActiveDbDialect(),
         externalConfigured: Boolean(process.env.DATABASE_URL?.trim()),
