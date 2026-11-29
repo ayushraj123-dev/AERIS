@@ -530,7 +530,7 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
     const prevGroqModel = process.env.GROQ_MODEL;
     process.env.GEMINI_API_KEY = 'gem-quota-key';
     process.env.GROQ_API_KEY = 'groq-backup-key';
-    process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+    process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
     const ctx = {
       location: PRESET_LOCATIONS[0],
@@ -638,7 +638,7 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
       const rec = await generateRecommendation(ctx);
       expect(rec.generatedBy).toBe('llm');
       expect(rec.providerName).toBe('groq');
-      expect(rec.modelName).toBe('llama-3.3-70b-versatile');
+      expect(rec.modelName).toBe('qwen/qwen3.8-27b');
       expect(calledUrls.filter((u) => u.includes('googleapis'))).toHaveLength(1);
       expect(calledUrls.filter((u) => u.includes('api.groq.com'))).toHaveLength(1);
       expect(calledUrls.some((u) => u.includes('api.openai.com'))).toBe(false);
@@ -716,7 +716,7 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
       // 1) Both disabled -> 0 fetch calls, deterministic fallback
       process.env.GEMINI_API_KEY = 'g-key';
       process.env.GROQ_API_KEY = 'q-key';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
       process.env.GEMINI_ENABLED = 'false';
       process.env.GROQ_ENABLED = 'false';
       let calls = 0;
@@ -729,6 +729,20 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
       expect(calls).toBe(0);
       expect(disabledOut.generatedBy).toBe('deterministic_fallback');
       expect(getAiProviderStatus().providers.gemini.status).toBe('ineligible');
+
+      // 1b) Retired August 2026 Groq model -> marked ineligible, 0 upstream Groq calls
+      process.env.GROQ_ENABLED = 'true';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      const retiredStatus = getAiProviderStatus();
+      expect(retiredStatus.providers.groq.eligible).toBe(false);
+      expect(retiredStatus.providers.groq.status).toBe('ineligible');
+      expect(retiredStatus.providers.groq.eligibilityReason).toContain('retired');
+      await generateRecommendation({
+        ...sampleCtx,
+        environmentalData: { ...sampleCtx.environmentalData, usAqi: 122 },
+      });
+      expect(calls).toBe(0);
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       // 2) Invalid model on Gemini (404) + malformed JSON on Groq -> deterministic fallback without crashing
       process.env.GEMINI_ENABLED = 'true';

@@ -660,7 +660,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       delete process.env.GEMINI_API_KEY;
       process.env.OPENAI_API_KEY = 'unused-openai-key';
       process.env.GROQ_API_KEY = 'groq-test-key-xyz789';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       let capturedUrl = '';
       let capturedBody: Record<string, unknown> = {};
@@ -678,10 +678,10 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       const out = await generateRecommendation(makeSampleContext());
       expect(out.generatedBy).toBe('llm');
       expect(out.providerName).toBe('groq');
-      expect(out.modelName).toBe('llama-3.3-70b-versatile');
+      expect(out.modelName).toBe('qwen/qwen3.8-27b');
       expect(capturedUrl).toBe('https://api.groq.com/openai/v1/chat/completions');
       expect(capturedUrl).not.toContain('api.openai.com');
-      expect(capturedBody.model).toBe('llama-3.3-70b-versatile');
+      expect(capturedBody.model).toBe('qwen/qwen3.8-27b');
     })
   );
 
@@ -729,7 +729,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     withCleanAiEnv(async () => {
       delete process.env.GEMINI_API_KEY;
       process.env.GROQ_API_KEY = 'groq-test-key-rate';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       const sleepCalls: number[] = [];
       setAiResilienceHooksForTests({
@@ -759,7 +759,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       expect(sleepCalls[0]).toBeGreaterThan(0);
       expect(out.generatedBy).toBe('llm');
       expect(out.providerName).toBe('groq');
-      expect(out.modelName).toBe('llama-3.3-70b-versatile');
+      expect(out.modelName).toBe('qwen/qwen3.8-27b');
     })
   );
 
@@ -768,7 +768,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-test-key-fallback';
       process.env.GROQ_API_KEY = 'groq-test-key-fallback';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       setAiResilienceHooksForTests({
         sleep: async () => undefined,
@@ -791,7 +791,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       const out = await generateRecommendation(makeSampleContext());
       expect(out.generatedBy).toBe('llm');
       expect(out.providerName).toBe('groq');
-      expect(out.modelName).toBe('llama-3.3-70b-versatile');
+      expect(out.modelName).toBe('qwen/qwen3.8-27b');
       // 3 Gemini attempts (initial + 2 retries), 1 Groq fallback attempt, 0 OpenAI attempts
       expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(3);
       expect(urls.filter((u) => u.includes('api.groq.com'))).toHaveLength(1);
@@ -804,7 +804,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-test-key-both-down';
       process.env.GROQ_API_KEY = 'groq-test-key-both-down';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       setAiResilienceHooksForTests({
         sleep: async () => undefined,
@@ -830,7 +830,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-secret-auth-err';
       process.env.GROQ_API_KEY = 'groq-secret-quota-err';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
 
       let fakeNow = 1_000_000;
       setAiResilienceHooksForTests({
@@ -963,7 +963,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     withCleanAiEnv(async () => {
       process.env.AI_PRIMARY_PROVIDER = 'groq';
       process.env.GROQ_API_KEY = 'groq-pref-key';
-      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GROQ_MODEL = 'qwen/qwen3.8-27b';
       process.env.GEMINI_API_KEY = 'gemini-fallback-key';
 
       setAiResilienceHooksForTests({

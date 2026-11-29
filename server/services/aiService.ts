@@ -149,14 +149,26 @@ export function isGeminiAudienceEligible(): { eligible: boolean; reason: string 
   return { eligible: true, reason: null };
 }
 
+const RETIRED_GROQ_MODELS = new Set([
+  'llama-3.1-8b-instant',
+  'llama-3.3-70b-versatile',
+]);
+
 function getGroqEligibility(): { eligible: boolean; reason: string | null } {
   if (process.env.GROQ_ENABLED?.trim().toLowerCase() === 'false') {
     return { eligible: false, reason: 'Disabled via GROQ_ENABLED=false' };
   }
-  if (process.env.GROQ_API_KEY?.trim() && !process.env.GROQ_MODEL?.trim()) {
+  const model = process.env.GROQ_MODEL?.trim();
+  if (process.env.GROQ_API_KEY?.trim() && !model) {
     return {
       eligible: false,
       reason: 'GROQ_MODEL not set; refusing to guess an unverified model ID',
+    };
+  }
+  if (model && RETIRED_GROQ_MODELS.has(model)) {
+    return {
+      eligible: false,
+      reason: `Configured GROQ_MODEL (${model}) was retired on August 16, 2026; use an active Free Plan model such as qwen/qwen3.8-27b`,
     };
   }
   return { eligible: true, reason: null };
@@ -730,6 +742,8 @@ async function callGroqJson(
   const model = process.env.GROQ_MODEL?.trim();
   if (!apiKey || !model) return null;
   const baseUrl = (process.env.GROQ_BASE_URL?.trim() || DEFAULT_GROQ_BASE_URL).replace(/\/+$/, '');
+  // Cap output tokens conservatively to stay within Groq Free Plan's 8,000 TPM ceiling
+  const safeMaxTokens = Math.min(maxOutputTokens, 1800);
 
   const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
     method: 'POST',
@@ -740,7 +754,7 @@ async function callGroqJson(
     body: JSON.stringify({
       model,
       temperature: 0.3,
-      max_tokens: maxOutputTokens,
+      max_tokens: safeMaxTokens,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
