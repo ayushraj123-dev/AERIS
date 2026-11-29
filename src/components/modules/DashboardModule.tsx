@@ -585,7 +585,11 @@ export function DashboardModule() {
           </div>
 
           {hourlyTrend.length > 0 ? (
-            <div className="h-72 w-full">
+            <div
+              role="region"
+              aria-label="36-hour US AQI and PM2.5 trajectory chart"
+              className="h-72 w-full"
+            >
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={hourlyTrend} margin={{ top: 12, right: 12, left: -18, bottom: 0 }}>
                   <defs>

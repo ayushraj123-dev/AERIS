@@ -600,7 +600,11 @@ export function EnvironmentalMapModule({ onboardingMode = false }: { onboardingM
       )}
 
       {/* Spatial Observatory Viewport */}
-      <div className="relative rounded-2xl overflow-hidden border border-[#D3DCE8] bg-[#E2EAF3] shadow-[0_14px_36px_rgba(14,23,38,0.09)]">
+      <div
+        role="region"
+        aria-label="Interactive spatial air quality and weather map"
+        className="relative rounded-2xl overflow-hidden border border-[#D3DCE8] bg-[#E2EAF3] shadow-[0_14px_36px_rgba(14,23,38,0.09)]"
+      >
         {/* Full-Bleed Leaflet Canvas */}
         <div className="h-[520px] sm:h-[580px] lg:h-[calc(100vh-8.25rem)] min-h-[520px] w-full relative z-0">
           <MapContainer

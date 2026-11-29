@@ -80,6 +80,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
+button:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--aeris-sky);
+  outline-offset: 2px;
+}
+
 /* Living air-current ribbon flow & floating particulate drift */
 @keyframes aeris-breeze-flow {
   from {

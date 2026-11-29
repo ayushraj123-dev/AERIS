@@ -278,7 +278,11 @@ export function DecisionSimulatorModule() {
               <Badge variant="cyan">{distanceKm} km trip</Badge>
             </div>
 
-            <div className="h-56 w-full">
+            <div
+              role="region"
+              aria-label="Commute mode emissions comparison bar chart"
+              className="h-56 w-full"
+            >
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={chartData} layout="vertical" margin={{ top: 4, right: 20, left: 8, bottom: 4 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#E2EAF3" horizontal={false} />
