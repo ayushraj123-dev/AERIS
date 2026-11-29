@@ -7,19 +7,23 @@ import type {
   StructuredAIContext,
 } from '../../shared/types.js';
 
-export type AiProviderId = 'gemini' | 'openai' | 'free_compat';
+export type AiProviderId = 'gemini' | 'groq';
 export type ProviderFailureKind =
   | 'rate_limit'
+  | 'daily_quota_exhausted'
+  | 'monthly_quota_exhausted'
   | 'quota_exhausted'
   | 'auth'
+  | 'invalid_model'
   | 'invalid_request'
   | 'server_unavailable'
   | 'timeout'
   | 'network'
+  | 'malformed_response'
   | 'empty_response';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-4-hydrogen';
-export const DEFAULT_OPENAI_MODEL = 'gpt-6-luna';
+export const DEFAULT_GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_RETRIES_PER_PROVIDER = 2;
@@ -47,10 +51,16 @@ STRICT SAFETY & ACCURACY RULES:
 interface ProviderHealthState {
   consecutiveFailures: number;
   lastFailureAt: number | null;
+  lastSuccessAt: number | null;
   cooldownUntil: number;
   lastErrorKind: ProviderFailureKind | null;
   totalRequests: number;
+  totalSuccesses: number;
   totalFailures: number;
+  estimatedTokensUsed: number;
+  remainingRequests: number | null;
+  remainingTokens: number | null;
+  quotaWarning: boolean;
 }
 
 interface CacheEntry<T> {
@@ -73,31 +83,23 @@ const defaultHooks: AiResilienceHooks = {
 let hooks: AiResilienceHooks = { ...defaultHooks };
 
 function createEmptyHealth(): Record<AiProviderId, ProviderHealthState> {
+  const empty = (): ProviderHealthState => ({
+    consecutiveFailures: 0,
+    lastFailureAt: null,
+    lastSuccessAt: null,
+    cooldownUntil: 0,
+    lastErrorKind: null,
+    totalRequests: 0,
+    totalSuccesses: 0,
+    totalFailures: 0,
+    estimatedTokensUsed: 0,
+    remainingRequests: null,
+    remainingTokens: null,
+    quotaWarning: false,
+  });
   return {
-    gemini: {
-      consecutiveFailures: 0,
-      lastFailureAt: null,
-      cooldownUntil: 0,
-      lastErrorKind: null,
-      totalRequests: 0,
-      totalFailures: 0,
-    },
-    openai: {
-      consecutiveFailures: 0,
-      lastFailureAt: null,
-      cooldownUntil: 0,
-      lastErrorKind: null,
-      totalRequests: 0,
-      totalFailures: 0,
-    },
-    free_compat: {
-      consecutiveFailures: 0,
-      lastFailureAt: null,
-      cooldownUntil: 0,
-      lastErrorKind: null,
-      totalRequests: 0,
-      totalFailures: 0,
-    },
+    gemini: empty(),
+    groq: empty(),
   };
 }
 
@@ -126,20 +128,47 @@ export function setAiResilienceHooksForTests(overrides?: Partial<AiResilienceHoo
 /**
  * Resolves configured Gemini and OpenAI model identifiers.
  */
-export function getConfiguredAiModels(): { gemini: string; openai: string; free_compat?: string } {
-  const freeModel = process.env.FREE_AI_MODEL?.trim();
+export function getConfiguredAiModels(): { gemini: string; groq: string | null } {
+  const groqModel = process.env.GROQ_MODEL?.trim() || null;
   return {
     gemini: process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL,
-    openai: process.env.OPENAI_MODEL?.trim() || DEFAULT_OPENAI_MODEL,
-    ...(freeModel ? { free_compat: freeModel } : {}),
+    groq: groqModel,
   };
+}
+
+export function isGeminiAudienceEligible(): { eligible: boolean; reason: string | null } {
+  if (process.env.GEMINI_ENABLED?.trim().toLowerCase() === 'false') {
+    return { eligible: false, reason: 'Disabled via GEMINI_ENABLED=false' };
+  }
+  if (process.env.GEMINI_ELIGIBLE_FOR_AUDIENCE?.trim().toLowerCase() === 'false') {
+    return {
+      eligible: false,
+      reason: 'Disabled for under-18 audience compliance (GEMINI_ELIGIBLE_FOR_AUDIENCE=false)',
+    };
+  }
+  return { eligible: true, reason: null };
+}
+
+function getGroqEligibility(): { eligible: boolean; reason: string | null } {
+  if (process.env.GROQ_ENABLED?.trim().toLowerCase() === 'false') {
+    return { eligible: false, reason: 'Disabled via GROQ_ENABLED=false' };
+  }
+  if (process.env.GROQ_API_KEY?.trim() && !process.env.GROQ_MODEL?.trim()) {
+    return {
+      eligible: false,
+      reason: 'GROQ_MODEL not set; refusing to guess an unverified model ID',
+    };
+  }
+  return { eligible: true, reason: null };
 }
 
 function getProviderOrder(): AiProviderId[] {
   const pref = process.env.AI_PRIMARY_PROVIDER?.trim().toLowerCase();
-  if (pref === 'openai') return ['openai', 'gemini', 'free_compat'];
-  if (pref === 'free_compat') return ['free_compat', 'gemini', 'openai'];
-  return ['gemini', 'free_compat', 'openai'];
+  const geminiElig = isGeminiAudienceEligible().eligible;
+  if (!geminiElig || pref === 'groq') {
+    return geminiElig ? ['groq', 'gemini'] : ['groq'];
+  }
+  return ['gemini', 'groq'];
 }
 
 function getRequestTimeoutMs(): number {
@@ -152,12 +181,14 @@ function getRequestTimeoutMs(): number {
 
 function hasProviderKey(provider: AiProviderId): boolean {
   if (provider === 'gemini') return Boolean(process.env.GEMINI_API_KEY?.trim());
-  if (provider === 'openai') return Boolean(process.env.OPENAI_API_KEY?.trim());
-  return Boolean(
-    process.env.FREE_AI_API_KEY?.trim() &&
-      process.env.FREE_AI_BASE_URL?.trim() &&
-      process.env.FREE_AI_MODEL?.trim()
-  );
+  return Boolean(process.env.GROQ_API_KEY?.trim());
+}
+
+function isProviderEligibleForRouting(provider: AiProviderId, now: number): boolean {
+  if (!hasProviderKey(provider)) return false;
+  if (provider === 'gemini' && !isGeminiAudienceEligible().eligible) return false;
+  if (provider === 'groq' && !getGroqEligibility().eligible) return false;
+  return isProviderHealthy(provider, now);
 }
 
 /**
@@ -168,56 +199,90 @@ export function getAiProviderStatus() {
   const order = getProviderOrder();
   const models = getConfiguredAiModels();
   const geminiConfigured = hasProviderKey('gemini');
-  const openaiConfigured = hasProviderKey('openai');
-  const freeCompatConfigured = hasProviderKey('free_compat');
+  const groqConfigured = hasProviderKey('groq');
 
   const formatHealth = (provider: AiProviderId, configured: boolean) => {
     const state = providerHealth[provider];
     const inCooldown = state.cooldownUntil > now;
-    let status: 'unconfigured' | 'quota_exhausted' | 'degraded_cooldown' | 'degraded' | 'healthy' =
-      'healthy';
+    const elig = provider === 'gemini' ? isGeminiAudienceEligible() : getGroqEligibility();
+    const isQuotaErr =
+      state.lastErrorKind === 'quota_exhausted' ||
+      state.lastErrorKind === 'daily_quota_exhausted' ||
+      state.lastErrorKind === 'monthly_quota_exhausted';
+
+    let status:
+      | 'unconfigured'
+      | 'ineligible'
+      | 'quota_exhausted'
+      | 'degraded_cooldown'
+      | 'degraded'
+      | 'healthy' = 'healthy';
     if (!configured) {
       status = 'unconfigured';
+    } else if (!elig.eligible) {
+      status = 'ineligible';
     } else if (inCooldown) {
       status = 'degraded_cooldown';
-    } else if (state.lastErrorKind === 'quota_exhausted') {
+    } else if (isQuotaErr) {
       status = 'quota_exhausted';
     } else if (state.consecutiveFailures >= TRANSIENT_FAILURE_THRESHOLD) {
       status = 'degraded';
     }
 
+    const circuitState: 'closed' | 'open' | 'half_open' = !inCooldown
+      ? state.lastErrorKind && state.cooldownUntil > 0
+        ? 'half_open'
+        : 'closed'
+      : 'open';
+
     return {
       configured,
+      eligible: elig.eligible,
+      eligibilityReason: elig.reason,
       model: models[provider] ?? 'unconfigured',
       status,
+      availability: status,
+      circuitState,
       cooldownRemainingMs: inCooldown ? state.cooldownUntil - now : 0,
+      lastSuccessAt: state.lastSuccessAt ? new Date(state.lastSuccessAt).toISOString() : null,
       consecutiveFailures: state.consecutiveFailures,
       lastErrorKind: state.lastErrorKind,
+      lastErrorCategory: state.lastErrorKind,
+      requestsAttempted: state.totalRequests,
+      requestsSucceeded: state.totalSuccesses,
+      requestsFailed: state.totalFailures,
       totalRequests: state.totalRequests,
       totalFailures: state.totalFailures,
+      eligibleForRouting: configured && elig.eligible && !inCooldown && !isQuotaErr,
+      estimatedTokensUsed: state.estimatedTokensUsed,
+      remainingRequests: state.remainingRequests,
+      remainingTokens: state.remainingTokens,
+      quotaWarning: state.quotaWarning,
     };
   };
 
   const healthByProvider: Record<AiProviderId, ReturnType<typeof formatHealth>> = {
     gemini: formatHealth('gemini', geminiConfigured),
-    openai: formatHealth('openai', openaiConfigured),
-    free_compat: formatHealth('free_compat', freeCompatConfigured),
+    groq: formatHealth('groq', groqConfigured),
   };
 
   const healthyConfigured = order.find((p) => healthByProvider[p].status === 'healthy');
-  const anyConfigured = order.some((p) => healthByProvider[p].configured);
+  const anyConfiguredAndEligible = order.some(
+    (p) => healthByProvider[p].configured && healthByProvider[p].eligible
+  );
   const effectiveMode = healthyConfigured ?? 'deterministic_fallback';
   const overallStatus: 'healthy' | 'degraded' | 'unavailable' = healthyConfigured
     ? 'healthy'
-    : anyConfigured
+    : anyConfiguredAndEligible
     ? 'degraded'
     : 'unavailable';
 
   return {
     primaryProvider: order[0],
-    fallbackProvider: order[1],
+    fallbackProvider: order[1] ?? null,
     effectiveMode,
     overallStatus,
+    openaiExcluded: true,
     models,
     providers: healthByProvider,
   };
@@ -230,8 +295,8 @@ export function redactSecrets(input: string): string {
   let out = input;
   const secrets = [
     process.env.GEMINI_API_KEY,
+    process.env.GROQ_API_KEY,
     process.env.OPENAI_API_KEY,
-    process.env.FREE_AI_API_KEY,
     process.env.WAQI_API_TOKEN,
     process.env.OPENAQ_API_KEY,
   ];
@@ -294,8 +359,7 @@ function classifyHttpFailure(
   retryAfterMs: number | null
 ): ProviderCallError {
   const lower = bodyText.toLowerCase();
-  const label =
-    provider === 'gemini' ? 'Gemini' : provider === 'openai' ? 'OpenAI' : 'Free AI Provider';
+  const label = provider === 'gemini' ? 'Gemini' : 'Groq';
 
   if (status === 401 || status === 403) {
     return new ProviderCallError({
@@ -308,21 +372,36 @@ function classifyHttpFailure(
   }
 
   if (status === 429) {
+    const isMonthlyQuota =
+      lower.includes('monthly') || lower.includes('per_month') || lower.includes('permonth');
+    const isDailyQuota =
+      lower.includes('perday') ||
+      lower.includes('per_day') ||
+      lower.includes('requestsperday') ||
+      lower.includes('requests per day') ||
+      lower.includes('tokens per day') ||
+      lower.includes('tpd') ||
+      lower.includes('rpd');
     const isQuotaExhausted =
+      isMonthlyQuota ||
+      isDailyQuota ||
       lower.includes('insufficient_quota') ||
       lower.includes('credit_balance_exhausted') ||
       lower.includes('quota exceeded') ||
       lower.includes('exceeded your current quota') ||
-      lower.includes('perday') ||
-      lower.includes('per_day') ||
-      lower.includes('requestsperday') ||
       lower.includes('limit: 0') ||
       (lower.includes('resource_exhausted') && lower.includes('quota')) ||
       lower.includes('billing');
+
     if (isQuotaExhausted) {
+      const kind: ProviderFailureKind = isMonthlyQuota
+        ? 'monthly_quota_exhausted'
+        : isDailyQuota
+        ? 'daily_quota_exhausted'
+        : 'quota_exhausted';
       return new ProviderCallError({
-        message: `${label} HTTP 429 quota/credit limit exhausted`,
-        kind: 'quota_exhausted',
+        message: `${label} HTTP 429 ${kind.replace(/_/g, ' ')}`,
+        kind,
         status,
         retryable: false,
         tripCircuitImmediately: true,
@@ -338,13 +417,29 @@ function classifyHttpFailure(
     });
   }
 
-  if (status === 400 || status === 404 || status === 422) {
+  if (
+    status === 404 ||
+    (status === 400 &&
+      (lower.includes('model_not_found') ||
+        lower.includes('does not exist') ||
+        lower.includes('is not found')))
+  ) {
     return new ProviderCallError({
-      message: `${label} HTTP ${status} invalid model or request`,
+      message: `${label} HTTP ${status} invalid model identifier`,
+      kind: 'invalid_model',
+      status,
+      retryable: false,
+      tripCircuitImmediately: true,
+    });
+  }
+
+  if (status === 400 || status === 422) {
+    return new ProviderCallError({
+      message: `${label} HTTP ${status} invalid request or schema`,
       kind: 'invalid_request',
       status,
       retryable: false,
-      tripCircuitImmediately: status === 404,
+      tripCircuitImmediately: false,
     });
   }
 
@@ -368,16 +463,17 @@ function classifyHttpFailure(
 
 function toProviderCallError(provider: AiProviderId, err: unknown): ProviderCallError {
   if (err instanceof ProviderCallError) return err;
+  const label = provider === 'gemini' ? 'Gemini' : 'Groq';
   if (err instanceof Error && err.name === 'AbortError') {
     return new ProviderCallError({
-      message: `${provider === 'gemini' ? 'Gemini' : 'OpenAI'} request timed out`,
+      message: `${label} request timed out`,
       kind: 'timeout',
       retryable: true,
     });
   }
   const msg = err instanceof Error ? err.message : 'Network failure';
   return new ProviderCallError({
-    message: `${provider === 'gemini' ? 'Gemini' : 'OpenAI'} network error: ${msg}`,
+    message: `${label} network error: ${msg}`,
     kind: 'network',
     retryable: true,
   });
@@ -401,11 +497,16 @@ function isProviderHealthy(provider: AiProviderId, now: number): boolean {
   return state.cooldownUntil === 0 || now >= state.cooldownUntil;
 }
 
-function recordProviderSuccess(provider: AiProviderId): void {
+function recordProviderSuccess(provider: AiProviderId, estimatedTokens = 0): void {
   const state = providerHealth[provider];
   state.consecutiveFailures = 0;
   state.cooldownUntil = 0;
   state.lastErrorKind = null;
+  state.totalSuccesses += 1;
+  state.lastSuccessAt = hooks.now();
+  if (estimatedTokens > 0) {
+    state.estimatedTokensUsed += estimatedTokens;
+  }
 }
 
 function recordProviderFailure(provider: AiProviderId, err: ProviderCallError, now: number): void {
@@ -416,8 +517,11 @@ function recordProviderFailure(provider: AiProviderId, err: ProviderCallError, n
   state.lastErrorKind = err.kind;
 
   if (err.tripCircuitImmediately) {
-    const baseCooldown =
-      err.kind === 'quota_exhausted' ? QUOTA_EXHAUSTED_COOLDOWN_MS : PERMANENT_COOLDOWN_MS;
+    const isQuota =
+      err.kind === 'quota_exhausted' ||
+      err.kind === 'daily_quota_exhausted' ||
+      err.kind === 'monthly_quota_exhausted';
+    const baseCooldown = isQuota ? QUOTA_EXHAUSTED_COOLDOWN_MS : PERMANENT_COOLDOWN_MS;
     state.cooldownUntil = now + Math.max(baseCooldown, err.retryAfterMs ?? 0);
     return;
   }
@@ -452,15 +556,45 @@ async function fetchWithTimeout(
   }
 }
 
-function compactContextForLlm(ctx: StructuredAIContext) {
+/**
+ * Strips personal identifiers, exact coordinates, and free-text family notes
+ * before sending context to unpaid/free-tier AI providers.
+ */
+export function compactContextForLlm(ctx: StructuredAIContext) {
   return {
-    location: ctx.location,
+    location: {
+      name: ctx.location.name,
+      region: ctx.location.region,
+      country: ctx.location.country,
+      timezone: ctx.location.timezone,
+    },
     dataTimestamps: ctx.dataTimestamps,
     environmentalData: ctx.environmentalData,
-    userPreferences: ctx.userPreferences,
+    userPreferences: {
+      commuteMode: ctx.userPreferences.commuteMode,
+      commuteDistanceKm: ctx.userPreferences.commuteDistanceKm,
+      activityPreferences: ctx.userPreferences.activityPreferences,
+      sensitivities: ctx.userPreferences.sensitivities,
+      // notes intentionally omitted so private family details are never sent to unpaid models
+    },
     availableResources: ctx.availableResources,
     userSchedule: ctx.userSchedule,
   };
+}
+
+export function sanitizeTextForUnpaidProvider(text: string): string {
+  return text
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]')
+    .replace(/\b(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4})\b/g, '[REDACTED_PHONE]')
+    .replace(/\b\d{3}-\d{2}-\d{4}\b/g, '[REDACTED_ID]');
+}
+
+export function containsSensitivePersonalData(text: string): boolean {
+  return (
+    /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.test(text) ||
+    /\b\d{3}-\d{2}-\d{4}\b/.test(text) ||
+    /\b(?:password|ssn|aadhaar|passport|credit\s*card)\b/i.test(text)
+  );
 }
 
 function hashKey(payload: unknown): string {
@@ -487,10 +621,40 @@ function setCachedValue<T>(key: string, value: T, now: number): void {
   responseCache.set(key, { value, expiresAt: now + CACHE_TTL_MS });
 }
 
+function updateRateLimitTelemetry(provider: AiProviderId, headers: Headers): void {
+  const state = providerHealth[provider];
+  const remReq = headers.get('x-ratelimit-remaining-requests');
+  const limReq = headers.get('x-ratelimit-limit-requests');
+  const remTok = headers.get('x-ratelimit-remaining-tokens');
+  const limTok = headers.get('x-ratelimit-limit-tokens');
+
+  if (remReq !== null && Number.isFinite(Number(remReq))) {
+    state.remainingRequests = Number(remReq);
+  }
+  if (remTok !== null && Number.isFinite(Number(remTok))) {
+    state.remainingTokens = Number(remTok);
+  }
+
+  const reqRatio =
+    remReq !== null && limReq !== null && Number(limReq) > 0
+      ? Number(remReq) / Number(limReq)
+      : null;
+  const tokRatio =
+    remTok !== null && limTok !== null && Number(limTok) > 0
+      ? Number(remTok) / Number(limTok)
+      : null;
+
+  state.quotaWarning =
+    (reqRatio !== null && reqRatio < 0.15) || (tokRatio !== null && tokRatio < 0.15);
+  if (state.quotaWarning) {
+    console.warn(`[AERIS AI] ${provider} approaching free-tier usage limit.`);
+  }
+}
+
 async function callGeminiJson(
   prompt: string,
-  maxOutputTokens = 4096
-): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
+  maxOutputTokens = 2048
+): Promise<{ text: string; model: string; provider: AiProviderId; estimatedTokens: number } | null> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
   const model = getConfiguredAiModels().gemini;
@@ -523,11 +687,22 @@ async function callGeminiJson(
     throw classifyHttpFailure('gemini', res.status, bodyText, retryAfterMs);
   }
 
-  const json = (await res.json()) as {
+  let json: {
     candidates?: Array<{
       content?: { parts?: Array<{ text?: string; thought?: boolean }> };
     }>;
+    usageMetadata?: { totalTokenCount?: number };
   };
+  try {
+    json = (await res.json()) as typeof json;
+  } catch {
+    throw new ProviderCallError({
+      message: 'Malformed JSON payload from Gemini API',
+      kind: 'malformed_response',
+      retryable: false,
+    });
+  }
+
   const parts = json.candidates?.[0]?.content?.parts ?? [];
   const text = parts
     .filter((part) => !part.thought && typeof part.text === 'string')
@@ -542,63 +717,19 @@ async function callGeminiJson(
       retryable: true,
     });
   }
-  return { text, model, provider: 'gemini' };
+  const estimatedTokens =
+    json.usageMetadata?.totalTokenCount ?? Math.ceil((prompt.length + text.length) / 4);
+  return { text, model, provider: 'gemini', estimatedTokens };
 }
 
-async function callOpenAiJson(
+async function callGroqJson(
   prompt: string,
   maxOutputTokens = 1400
-): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
-  const apiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!apiKey) return null;
-  const model = getConfiguredAiModels().openai;
-
-  const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.3,
-      max_completion_tokens: maxOutputTokens,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: prompt },
-      ],
-    }),
-  });
-
-  if (!res.ok) {
-    const bodyText = await res.text().catch(() => '');
-    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'), hooks.now());
-    throw classifyHttpFailure('openai', res.status, bodyText, retryAfterMs);
-  }
-
-  const json = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string | null } }>;
-  };
-  const text = json.choices?.[0]?.message?.content?.trim();
-  if (!text) {
-    throw new ProviderCallError({
-      message: 'Empty response from OpenAI API',
-      kind: 'empty_response',
-      retryable: true,
-    });
-  }
-  return { text, model, provider: 'openai' };
-}
-
-async function callFreeCompatJson(
-  prompt: string,
-  maxOutputTokens = 1400
-): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
-  const apiKey = process.env.FREE_AI_API_KEY?.trim();
-  const baseUrl = process.env.FREE_AI_BASE_URL?.trim().replace(/\/+$/, '');
-  const model = process.env.FREE_AI_MODEL?.trim();
-  if (!apiKey || !baseUrl || !model) return null;
+): Promise<{ text: string; model: string; provider: AiProviderId; estimatedTokens: number } | null> {
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  const model = process.env.GROQ_MODEL?.trim();
+  if (!apiKey || !model) return null;
+  const baseUrl = (process.env.GROQ_BASE_URL?.trim() || DEFAULT_GROQ_BASE_URL).replace(/\/+$/, '');
 
   const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
     method: 'POST',
@@ -618,31 +749,46 @@ async function callFreeCompatJson(
     }),
   });
 
+  updateRateLimitTelemetry('groq', res.headers);
+
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
     const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'), hooks.now());
-    throw classifyHttpFailure('free_compat', res.status, bodyText, retryAfterMs);
+    throw classifyHttpFailure('groq', res.status, bodyText, retryAfterMs);
   }
 
-  const json = (await res.json()) as {
+  let json: {
     choices?: Array<{ message?: { content?: string | null } }>;
+    usage?: { total_tokens?: number };
   };
+  try {
+    json = (await res.json()) as typeof json;
+  } catch {
+    throw new ProviderCallError({
+      message: 'Malformed JSON payload from Groq API',
+      kind: 'malformed_response',
+      retryable: false,
+    });
+  }
+
   const text = json.choices?.[0]?.message?.content?.trim();
   if (!text) {
     throw new ProviderCallError({
-      message: 'Empty response from free AI provider',
+      message: 'Empty response from Groq API',
       kind: 'empty_response',
       retryable: true,
     });
   }
-  return { text, model, provider: 'free_compat' };
+  const estimatedTokens =
+    json.usage?.total_tokens ?? Math.ceil((prompt.length + text.length) / 4);
+  return { text, model, provider: 'groq', estimatedTokens };
 }
 
 async function callProviderWithRetries(
   provider: AiProviderId,
   prompt: string,
   maxOutputTokens: number
-): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
+): Promise<{ text: string; model: string; provider: AiProviderId; estimatedTokens: number } | null> {
   if (!hasProviderKey(provider)) return null;
   providerHealth[provider].totalRequests += 1;
 
@@ -651,11 +797,9 @@ async function callProviderWithRetries(
       const result =
         provider === 'gemini'
           ? await callGeminiJson(prompt, maxOutputTokens)
-          : provider === 'openai'
-          ? await callOpenAiJson(prompt, maxOutputTokens)
-          : await callFreeCompatJson(prompt, maxOutputTokens);
+          : await callGroqJson(prompt, maxOutputTokens);
       if (result) {
-        recordProviderSuccess(provider);
+        recordProviderSuccess(provider, result.estimatedTokens);
       }
       return result;
     } catch (rawErr) {
@@ -677,32 +821,198 @@ async function callProviderWithRetries(
 
 async function invokeLlmJson(
   prompt: string,
-  maxOutputTokens = 1400
+  maxOutputTokens = 1400,
+  options?: { skipUnpaidGemini?: boolean }
 ): Promise<{ text: string; model: string; provider: AiProviderId } | null> {
   const now = hooks.now();
-  const configuredProviders = getProviderOrder().filter((provider) => hasProviderKey(provider));
-  if (configuredProviders.length === 0) return null;
-
-  // Prefer currently healthy providers first while keeping single-hop fallback bounded.
-  const orderedToTry = [
-    ...configuredProviders.filter((p) => isProviderHealthy(p, now)),
-  ];
+  const orderedToTry = getProviderOrder().filter((provider) => {
+    if (options?.skipUnpaidGemini && provider === 'gemini') return false;
+    return isProviderEligibleForRouting(provider, now);
+  });
 
   if (orderedToTry.length === 0) {
-    console.warn('[AERIS AI] All configured providers in cooldown; using deterministic guidance.');
+    console.warn('[AERIS AI] No eligible healthy cloud AI providers available; using deterministic guidance.');
     return null;
   }
 
   for (const provider of orderedToTry) {
     try {
       const result = await callProviderWithRetries(provider, prompt, maxOutputTokens);
-      if (result) return result;
+      if (result) {
+        return { text: result.text, model: result.model, provider: result.provider };
+      }
     } catch (err) {
       const msg = err instanceof Error ? redactSecrets(err.message) : 'Unavailable';
       console.warn(`[AERIS AI] ${provider} unavailable (${msg}).`);
     }
   }
   return null;
+}
+
+export type StreamChatEvent =
+  | { type: 'token'; provider: AiProviderId; model: string; text: string }
+  | { type: 'done'; provider: AiProviderId; model: string }
+  | { type: 'interrupted'; provider: AiProviderId; message: string; retryProvider: AiProviderId | null }
+  | { type: 'fallback'; message: string };
+
+/**
+ * Streams a chat response with pre-first-token failover across Gemini -> Groq.
+ * Never concatenates partial output from two models.
+ */
+export async function streamChatReply(
+  ctx: StructuredAIContext,
+  userMessage: string,
+  onEvent: (event: StreamChatEvent) => void
+): Promise<void> {
+  const now = hooks.now();
+  const scrubbedMsg = sanitizeTextForUnpaidProvider(userMessage.trim().slice(0, MAX_CHAT_MESSAGE_CHARS));
+  const skipGemini = containsSensitivePersonalData(userMessage);
+  const compactCtx = compactContextForLlm(ctx);
+  const prompt = `Answer concisely using ONLY StructuredAIContext:\nUser: ${scrubbedMsg}\nContext: ${JSON.stringify(
+    compactCtx
+  )}`;
+
+  const candidates = getProviderOrder().filter((p) => {
+    if (skipGemini && p === 'gemini') return false;
+    return isProviderEligibleForRouting(p, now);
+  });
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const provider = candidates[i];
+    let emittedFirstToken = false;
+    try {
+      providerHealth[provider].totalRequests += 1;
+      if (provider === 'gemini') {
+        const apiKey = process.env.GEMINI_API_KEY?.trim();
+        const model = getConfiguredAiModels().gemini;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:streamGenerateContent?alt=sse`;
+        const res = await fetchWithTimeout(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey! },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: { temperature: 0.3, maxOutputTokens: 1024 },
+          }),
+        });
+        if (!res.ok || !res.body) {
+          const bodyText = await res.text().catch(() => '');
+          throw classifyHttpFailure('gemini', res.status, bodyText, parseRetryAfterMs(res.headers.get('Retry-After')));
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(payload) as {
+                candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+              };
+              const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
+              if (text) {
+                emittedFirstToken = true;
+                onEvent({ type: 'token', provider: 'gemini', model, text });
+              }
+            } catch {
+              // ignore partial SSE line
+            }
+          }
+        }
+        if (!emittedFirstToken) {
+          throw new ProviderCallError({
+            message: 'Empty stream from Gemini',
+            kind: 'empty_response',
+            retryable: true,
+          });
+        }
+        recordProviderSuccess('gemini');
+        onEvent({ type: 'done', provider: 'gemini', model });
+        return;
+      } else {
+        const apiKey = process.env.GROQ_API_KEY?.trim();
+        const model = process.env.GROQ_MODEL?.trim();
+        const baseUrl = (process.env.GROQ_BASE_URL?.trim() || DEFAULT_GROQ_BASE_URL).replace(/\/+$/, '');
+        const res = await fetchWithTimeout(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            model,
+            stream: true,
+            temperature: 0.3,
+            max_tokens: 1024,
+            messages: [
+              { role: 'system', content: SYSTEM_PROMPT },
+              { role: 'user', content: prompt },
+            ],
+          }),
+        });
+        updateRateLimitTelemetry('groq', res.headers);
+        if (!res.ok || !res.body) {
+          const bodyText = await res.text().catch(() => '');
+          throw classifyHttpFailure('groq', res.status, bodyText, parseRetryAfterMs(res.headers.get('Retry-After')));
+        }
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = decoder.decode(value, { stream: true });
+          for (const line of chunk.split('\n')) {
+            if (!line.startsWith('data:')) continue;
+            const payload = line.slice(5).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const parsed = JSON.parse(payload) as {
+                choices?: Array<{ delta?: { content?: string } }>;
+              };
+              const text = parsed.choices?.[0]?.delta?.content;
+              if (text) {
+                emittedFirstToken = true;
+                onEvent({ type: 'token', provider: 'groq', model: model!, text });
+              }
+            } catch {
+              // ignore partial SSE line
+            }
+          }
+        }
+        if (!emittedFirstToken) {
+          throw new ProviderCallError({
+            message: 'Empty stream from Groq',
+            kind: 'empty_response',
+            retryable: true,
+          });
+        }
+        recordProviderSuccess('groq');
+        onEvent({ type: 'done', provider: 'groq', model: model! });
+        return;
+      }
+    } catch (rawErr) {
+      const err = toProviderCallError(provider, rawErr);
+      recordProviderFailure(provider, err, hooks.now());
+      if (emittedFirstToken) {
+        onEvent({
+          type: 'interrupted',
+          provider,
+          message: err.message,
+          retryProvider: candidates[i + 1] ?? null,
+        });
+        return;
+      }
+      // Failed before first token: fail over cleanly to next provider
+    }
+  }
+
+  onEvent({
+    type: 'fallback',
+    message: buildAiAvailabilityNote(),
+  });
 }
 
 async function runDeduplicated<T>(dedupeKey: string, work: () => Promise<T>): Promise<T> {
@@ -852,6 +1162,7 @@ ${JSON.stringify(compactCtx)}`;
           ? parsed.assumptions
           : ['Outdoor regional data used as baseline guidance.'],
         generatedBy: 'llm',
+        providerName: llmResult.provider,
         modelName: llmResult.model,
         generatedAt: new Date(hooks.now()).toISOString(),
       };
@@ -987,9 +1298,17 @@ export async function generateDailyPlanner(ctx: StructuredAIContext): Promise<Pl
 StructuredAIContext:
 ${JSON.stringify(compactCtx)}`;
 
-    const llmResult = await invokeLlmJson(prompt, 5120);
+    const llmResult = await invokeLlmJson(prompt, 2560);
     if (!llmResult) {
-      return buildDeterministicPlanner(ctx);
+      const fallback = buildDeterministicPlanner(ctx);
+      return {
+        ...fallback,
+        summary: {
+          ...fallback.summary,
+          providerName: 'deterministic_fallback',
+          aiAvailabilityNote: buildAiAvailabilityNote(),
+        },
+      };
     }
 
     try {
@@ -1023,6 +1342,7 @@ ${JSON.stringify(compactCtx)}`;
           ...parsed.summary,
           id: `plan-sum-${hooks.now()}`,
           generatedBy: 'llm',
+          providerName: llmResult.provider,
           modelName: llmResult.model,
           generatedAt: new Date(hooks.now()).toISOString(),
         },
@@ -1042,10 +1362,12 @@ export async function generateChatReply(
   history: Array<{ role: 'user' | 'assistant'; content: string }>
 ): Promise<ChatMessage> {
   const compactCtx = compactContextForLlm(ctx);
-  const trimmedMessage = userMessage.trim().slice(0, MAX_CHAT_MESSAGE_CHARS);
+  const rawMessage = userMessage.trim().slice(0, MAX_CHAT_MESSAGE_CHARS);
+  const skipUnpaidGemini = containsSensitivePersonalData(rawMessage);
+  const trimmedMessage = sanitizeTextForUnpaidProvider(rawMessage);
   const trimmedHistory = history.slice(-MAX_CHAT_HISTORY_MESSAGES).map((m) => ({
     role: m.role,
-    content: m.content.trim().slice(0, MAX_CHAT_HISTORY_CHARS),
+    content: sanitizeTextForUnpaidProvider(m.content.trim().slice(0, MAX_CHAT_HISTORY_CHARS)),
   }));
 
   const dedupeKey = `chat:${hashKey({
@@ -1077,7 +1399,7 @@ User question: ${trimmedMessage}
 StructuredAIContext:
 ${JSON.stringify(compactCtx)}`;
 
-    const llmResult = await invokeLlmJson(prompt, 4096);
+    const llmResult = await invokeLlmJson(prompt, 2048, { skipUnpaidGemini });
     if (llmResult) {
       try {
         const parsed = parseLlmJson<{
@@ -1102,6 +1424,8 @@ ${JSON.stringify(compactCtx)}`;
             alternativeAction: parsed.alternativeAction,
             assumptions: parsed.assumptions,
             generatedBy: 'llm',
+            providerName: llmResult.provider,
+            modelName: llmResult.model,
           },
         };
       } catch {
@@ -1217,11 +1541,13 @@ ${JSON.stringify(compactCtx)}`;
       structured: {
         recommendation: tailoredRecommendation,
         reasoning: baseRec.reasoning,
-        confidenceOrUncertainty: `${baseRec.confidenceOrUncertainty} (Running in deterministic public-health mode; configure GEMINI_API_KEY or OPENAI_API_KEY on the server for live LLM dialogue.)`,
+        confidenceOrUncertainty: `${baseRec.confidenceOrUncertainty} (Running in deterministic public-health mode; configure GEMINI_API_KEY or GROQ_API_KEY on the server for live LLM dialogue.)`,
         relevantDataReferences: baseRec.relevantDataReferences,
         alternativeAction: tailoredAlternative,
         assumptions: baseRec.assumptions,
         generatedBy: 'deterministic_fallback',
+        providerName: 'deterministic_fallback',
+        aiAvailabilityNote: buildAiAvailabilityNote(),
       },
     };
   });

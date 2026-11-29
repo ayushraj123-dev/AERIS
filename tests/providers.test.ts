@@ -17,9 +17,13 @@ import {
   writeCompliantCache,
 } from '../server/services/providerOrchestrator.js';
 import {
+  compactContextForLlm,
+  generateChatReply,
   generateRecommendation,
   getAiProviderStatus,
   resetAiServiceState,
+  streamChatReply,
+  type StreamChatEvent,
 } from '../server/services/aiService.js';
 import { fetchRainViewerMetadata } from '../server/services/radarService.js';
 import {
@@ -515,6 +519,266 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
       else process.env.GEMINI_API_KEY = prevGemini;
       if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prevOpenAi;
+      resetAiServiceState();
+    }
+  });
+
+  it('fails over from Gemini daily quota exhaustion to Groq and excludes sensitive context from unpaid Gemini', async () => {
+    resetAiServiceState();
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGroqKey = process.env.GROQ_API_KEY;
+    const prevGroqModel = process.env.GROQ_MODEL;
+    process.env.GEMINI_API_KEY = 'gem-quota-key';
+    process.env.GROQ_API_KEY = 'groq-backup-key';
+    process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+
+    const ctx = {
+      location: PRESET_LOCATIONS[0],
+      environmentalData: {
+        usAqi: 175,
+        category: 'Unhealthy' as const,
+        pm25: 105,
+        pm10: 130,
+        no2: 30,
+        o3: 35,
+        temperatureC: 16,
+        humidityPct: 70,
+        windSpeedKmh: 5,
+        primaryProvenance: 'measured' as const,
+        source: 'WAQI',
+        next12hPeakAqi: 185,
+        next12hLowestAqi: 140,
+      },
+      dataTimestamps: {
+        observationTime: '2026-11-29T04:00:00+05:30',
+        fetchedAt: '2026-11-29T04:05:00Z',
+      },
+      userSchedule: {
+        morningCommuteWindow: '08:00-09:00',
+        schoolOrCareWindow: '08:30-14:30',
+        outdoorExerciseWindow: '06:30-07:30',
+        eveningReturnWindow: '17:30-19:00',
+      },
+      userPreferences: {
+        commuteMode: 'public_transit' as const,
+        commuteDistanceKm: 10,
+        activityPreferences: ['walking'],
+        sensitivities: ['none' as const],
+        notes: 'PRIVATE_FAMILY_NOTE_DO_NOT_SEND_JOHN_DOE',
+      },
+      availableResources: {
+        budgetConstraint: 'low' as const,
+        equipment: {
+          hepaPurifiers: 1,
+          hasMerv13Hvac: false,
+          hasCorsiRosenthalBox: false,
+          hasIndoorPmMonitor: false,
+          hasWindowSeals: false,
+          hasKitchenExhaust: false,
+        },
+      },
+    };
+
+    // 1) Privacy check: compactContextForLlm strips notes and exact lat/lon
+    const compacted = compactContextForLlm(ctx);
+    expect(JSON.stringify(compacted)).not.toContain('PRIVATE_FAMILY_NOTE_DO_NOT_SEND_JOHN_DOE');
+    expect((compacted.location as Record<string, unknown>).latitude).toBeUndefined();
+
+    const calledUrls: string[] = [];
+    const sentBodies: string[] = [];
+    globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      calledUrls.push(url);
+      sentBodies.push(String(init?.body || ''));
+      if (url.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: 429,
+              status: 'RESOURCE_EXHAUSTED',
+              message: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier limit: 20 exceeded',
+            },
+          }),
+          { status: 429 }
+        );
+      }
+      if (url.includes('api.groq.com')) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    answer: 'Use HEPA indoors.',
+                    title: 'Groq Failover Guidance',
+                    recommendation: 'Use HEPA indoors.',
+                    reasoning: 'AQI 175 is unhealthy.',
+                    confidenceOrUncertainty: 'Measured station baseline.',
+                    relevantDataReferences: ['US AQI: 175'],
+                    alternativeAction: 'Wear N95 outdoors.',
+                    assumptions: ['Indoor filtration active'],
+                  }),
+                },
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: {
+              'x-ratelimit-remaining-requests': '25',
+              'x-ratelimit-limit-requests': '30',
+            },
+          }
+        );
+      }
+      return new Response('{}', { status: 404 });
+    }) as typeof fetch;
+
+    try {
+      const rec = await generateRecommendation(ctx);
+      expect(rec.generatedBy).toBe('llm');
+      expect(rec.providerName).toBe('groq');
+      expect(rec.modelName).toBe('llama-3.3-70b-versatile');
+      expect(calledUrls.filter((u) => u.includes('googleapis'))).toHaveLength(1);
+      expect(calledUrls.filter((u) => u.includes('api.groq.com'))).toHaveLength(1);
+      expect(calledUrls.some((u) => u.includes('api.openai.com'))).toBe(false);
+      expect(sentBodies.join('\n')).not.toContain('PRIVATE_FAMILY_NOTE_DO_NOT_SEND_JOHN_DOE');
+
+      // 2) Sensitive PII in chat skips unpaid Gemini and routes to Groq with email scrubbed
+      const chat = await generateChatReply(ctx, 'My email is alice@example.com, is AQI safe?', []);
+      expect(chat.structured?.generatedBy).toBe('llm');
+      expect(chat.structured?.providerName).toBe('groq');
+      expect(sentBodies[sentBodies.length - 1]).not.toContain('alice@example.com');
+    } finally {
+      if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGroqKey === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroqKey;
+      if (prevGroqModel === undefined) delete process.env.GROQ_MODEL;
+      else process.env.GROQ_MODEL = prevGroqModel;
+      resetAiServiceState();
+    }
+  });
+
+  it('handles disabled providers, invalid model IDs, malformed responses, and safe streaming failover', async () => {
+    resetAiServiceState();
+    const prevGemEnabled = process.env.GEMINI_ENABLED;
+    const prevGroqEnabled = process.env.GROQ_ENABLED;
+    const prevGemKey = process.env.GEMINI_API_KEY;
+    const prevGroqKey = process.env.GROQ_API_KEY;
+    const prevGroqModel = process.env.GROQ_MODEL;
+
+    const sampleCtx = {
+      location: PRESET_LOCATIONS[0],
+      environmentalData: {
+        usAqi: 120,
+        category: 'Unhealthy for Sensitive Groups' as const,
+        pm25: 55,
+        pm10: 80,
+        no2: 20,
+        o3: 30,
+        temperatureC: 20,
+        humidityPct: 60,
+        windSpeedKmh: 8,
+        primaryProvenance: 'measured' as const,
+        source: 'WAQI',
+        next12hPeakAqi: 130,
+        next12hLowestAqi: 95,
+      },
+      dataTimestamps: { observationTime: '2026-11-29T04:00:00+05:30', fetchedAt: '2026-11-29T04:05:00Z' },
+      userSchedule: {
+        morningCommuteWindow: '08:00-09:00',
+        schoolOrCareWindow: '08:30-14:30',
+        outdoorExerciseWindow: '06:30-07:30',
+        eveningReturnWindow: '17:30-19:00',
+      },
+      userPreferences: {
+        commuteMode: 'walking' as const,
+        commuteDistanceKm: 2,
+        activityPreferences: ['walking'],
+        sensitivities: ['none' as const],
+        notes: '',
+      },
+      availableResources: {
+        budgetConstraint: 'low' as const,
+        equipment: {
+          hepaPurifiers: 0,
+          hasMerv13Hvac: false,
+          hasCorsiRosenthalBox: false,
+          hasIndoorPmMonitor: false,
+          hasWindowSeals: false,
+          hasKitchenExhaust: false,
+        },
+      },
+    };
+
+    try {
+      // 1) Both disabled -> 0 fetch calls, deterministic fallback
+      process.env.GEMINI_API_KEY = 'g-key';
+      process.env.GROQ_API_KEY = 'q-key';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
+      process.env.GEMINI_ENABLED = 'false';
+      process.env.GROQ_ENABLED = 'false';
+      let calls = 0;
+      globalThis.fetch = (async () => {
+        calls += 1;
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch;
+
+      const disabledOut = await generateRecommendation(sampleCtx);
+      expect(calls).toBe(0);
+      expect(disabledOut.generatedBy).toBe('deterministic_fallback');
+      expect(getAiProviderStatus().providers.gemini.status).toBe('ineligible');
+
+      // 2) Invalid model on Gemini (404) + malformed JSON on Groq -> deterministic fallback without crashing
+      process.env.GEMINI_ENABLED = 'true';
+      process.env.GROQ_ENABLED = 'true';
+      resetAiServiceState();
+      globalThis.fetch = (async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('googleapis')) {
+          return new Response(JSON.stringify({ error: { message: 'model_not_found' } }), { status: 404 });
+        }
+        return new Response('NOT_JSON{{{', { status: 200 });
+      }) as typeof fetch;
+
+      const malformedOut = await generateRecommendation({
+        ...sampleCtx,
+        environmentalData: { ...sampleCtx.environmentalData, usAqi: 121 },
+      });
+      expect(malformedOut.generatedBy).toBe('deterministic_fallback');
+      expect(getAiProviderStatus().providers.gemini.lastErrorKind).toBe('invalid_model');
+
+      // 3) Streaming pre-first-token failover: Gemini 503 -> Groq streams cleanly
+      resetAiServiceState();
+      globalThis.fetch = (async (input: string | URL) => {
+        const url = String(input);
+        if (url.includes('googleapis')) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        const sse =
+          'data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n' +
+          'data: {"choices":[{"delta":{"content":"world"}}]}\n\n' +
+          'data: [DONE]\n\n';
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }) as typeof fetch;
+
+      const events: StreamChatEvent[] = [];
+      await streamChatReply(sampleCtx, 'Air quality?', (e) => events.push(e));
+      expect(events.some((e) => e.type === 'token' && e.provider === 'groq')).toBe(true);
+      expect(events.some((e) => e.type === 'done' && e.provider === 'groq')).toBe(true);
+      expect(events.some((e) => e.type === 'token' && e.provider === 'gemini')).toBe(false);
+    } finally {
+      if (prevGemEnabled === undefined) delete process.env.GEMINI_ENABLED;
+      else process.env.GEMINI_ENABLED = prevGemEnabled;
+      if (prevGroqEnabled === undefined) delete process.env.GROQ_ENABLED;
+      else process.env.GROQ_ENABLED = prevGroqEnabled;
+      if (prevGemKey === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = prevGemKey;
+      if (prevGroqKey === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroqKey;
+      if (prevGroqModel === undefined) delete process.env.GROQ_MODEL;
+      else process.env.GROQ_MODEL = prevGroqModel;
       resetAiServiceState();
     }
   });

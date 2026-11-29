@@ -300,6 +300,7 @@ export interface AIRecommendationOutput {
   alternativeAction: string;
   assumptions: string[];
   generatedBy: 'llm' | 'deterministic_fallback';
+  providerName?: 'gemini' | 'groq' | 'deterministic_fallback';
   modelName?: string;
   aiAvailabilityNote?: string;
   generatedAt: string;
@@ -352,6 +353,9 @@ export interface ChatMessage {
     alternativeAction?: string;
     assumptions?: string[];
     generatedBy: 'llm' | 'deterministic_fallback';
+    providerName?: 'gemini' | 'groq' | 'deterministic_fallback';
+    modelName?: string;
+    aiAvailabilityNote?: string;
   };
 }
 

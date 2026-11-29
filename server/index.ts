@@ -252,7 +252,11 @@ export function createApp() {
   app.get('/api/providers/status', async (_req, res) => {
     try {
       const status = await getProvidersStatus();
-      res.json(status);
+      const ai = getAiProviderStatus();
+      res.json({
+        ...status,
+        ai,
+      });
     } catch {
       res.status(503).json({ error: 'Provider diagnostics temporarily unavailable.' });
     }

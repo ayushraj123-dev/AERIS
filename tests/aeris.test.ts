@@ -13,7 +13,7 @@ import {
   buildDeterministicPlanner,
   buildDeterministicRecommendation,
   DEFAULT_GEMINI_MODEL,
-  DEFAULT_OPENAI_MODEL,
+  DEFAULT_GROQ_BASE_URL,
   generateChatReply,
   generateRecommendation,
   getAiProviderStatus,
@@ -564,15 +564,18 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     return async () => {
       const savedEnv = {
         GEMINI_API_KEY: process.env.GEMINI_API_KEY,
-        OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+        GROQ_API_KEY: process.env.GROQ_API_KEY,
         GEMINI_MODEL: process.env.GEMINI_MODEL,
-        OPENAI_MODEL: process.env.OPENAI_MODEL,
+        GROQ_MODEL: process.env.GROQ_MODEL,
+        GROQ_BASE_URL: process.env.GROQ_BASE_URL,
+        OPENAI_API_KEY: process.env.OPENAI_API_KEY,
         AI_PRIMARY_PROVIDER: process.env.AI_PRIMARY_PROVIDER,
       };
       const prevFetch = globalThis.fetch;
       resetAiServiceState();
       delete process.env.GEMINI_MODEL;
-      delete process.env.OPENAI_MODEL;
+      delete process.env.GROQ_MODEL;
+      delete process.env.GROQ_BASE_URL;
       delete process.env.AI_PRIMARY_PROVIDER;
       try {
         await fn();
@@ -604,22 +607,22 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
   });
 
   it(
-    'defaults to modernized Gemini and OpenAI models and redacts secrets',
+    'defaults to Gemini primary and Groq secondary models and redacts secrets',
     withCleanAiEnv(() => {
       expect(DEFAULT_GEMINI_MODEL).toBe('gemini-4-hydrogen');
-      expect(DEFAULT_OPENAI_MODEL).toBe('gpt-6-luna');
+      expect(DEFAULT_GROQ_BASE_URL).toBe('https://api.groq.com/openai/v1');
       expect(getConfiguredAiModels()).toEqual({
         gemini: 'gemini-4-hydrogen',
-        openai: 'gpt-6-luna',
+        groq: null,
       });
 
       process.env.GEMINI_API_KEY = 'secret-gemini-test-key-12345';
-      process.env.OPENAI_API_KEY = 'sk-secret-openai-test-key-67890';
+      process.env.GROQ_API_KEY = 'gsk_secret_groq_test_key_67890';
       const sanitized = redactSecrets(
-        'Failed https://example.com?key=secret-gemini-test-key-12345 with Bearer sk-secret-openai-test-key-67890'
+        'Failed https://example.com?key=secret-gemini-test-key-12345 with Bearer gsk_secret_groq_test_key_67890'
       );
       expect(sanitized).not.toContain('secret-gemini-test-key-12345');
-      expect(sanitized).not.toContain('sk-secret-openai-test-key-67890');
+      expect(sanitized).not.toContain('gsk_secret_groq_test_key_67890');
     })
   );
 
@@ -652,13 +655,17 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
   );
 
   it(
-    'completes successful OpenAI requests using gpt-6-luna and max_completion_tokens',
+    'completes successful Groq requests using configured model and excludes OpenAI',
     withCleanAiEnv(async () => {
       delete process.env.GEMINI_API_KEY;
-      process.env.OPENAI_API_KEY = 'openai-test-key-xyz789';
+      process.env.OPENAI_API_KEY = 'unused-openai-key';
+      process.env.GROQ_API_KEY = 'groq-test-key-xyz789';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
 
+      let capturedUrl = '';
       let capturedBody: Record<string, unknown> = {};
-      globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        capturedUrl = String(input);
         capturedBody = JSON.parse(String(init?.body || '{}'));
         return new Response(
           JSON.stringify({
@@ -670,10 +677,11 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
 
       const out = await generateRecommendation(makeSampleContext());
       expect(out.generatedBy).toBe('llm');
-      expect(out.modelName).toBe('gpt-6-luna');
-      expect(capturedBody.model).toBe('gpt-6-luna');
-      expect(typeof capturedBody.max_completion_tokens).toBe('number');
-      expect(capturedBody.max_tokens).toBeUndefined();
+      expect(out.providerName).toBe('groq');
+      expect(out.modelName).toBe('llama-3.3-70b-versatile');
+      expect(capturedUrl).toBe('https://api.groq.com/openai/v1/chat/completions');
+      expect(capturedUrl).not.toContain('api.openai.com');
+      expect(capturedBody.model).toBe('llama-3.3-70b-versatile');
     })
   );
 
@@ -717,10 +725,11 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
   );
 
   it(
-    'handles OpenAI HTTP 429 rate limits with backoff and jitter then succeeds',
+    'handles Groq HTTP 429 rate limits with backoff and jitter then succeeds',
     withCleanAiEnv(async () => {
       delete process.env.GEMINI_API_KEY;
-      process.env.OPENAI_API_KEY = 'openai-test-key-rate';
+      process.env.GROQ_API_KEY = 'groq-test-key-rate';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
 
       const sleepCalls: number[] = [];
       setAiResilienceHooksForTests({
@@ -749,15 +758,17 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       expect(sleepCalls).toHaveLength(1);
       expect(sleepCalls[0]).toBeGreaterThan(0);
       expect(out.generatedBy).toBe('llm');
-      expect(out.modelName).toBe('gpt-6-luna');
+      expect(out.providerName).toBe('groq');
+      expect(out.modelName).toBe('llama-3.3-70b-versatile');
     })
   );
 
   it(
-    'falls back from primary Gemini to OpenAI once when Gemini exhausts retries or quota',
+    'falls back from primary Gemini to Groq once when Gemini exhausts retries or quota',
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-test-key-fallback';
-      process.env.OPENAI_API_KEY = 'openai-test-key-fallback';
+      process.env.GROQ_API_KEY = 'groq-test-key-fallback';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
 
       setAiResilienceHooksForTests({
         sleep: async () => undefined,
@@ -779,10 +790,12 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
 
       const out = await generateRecommendation(makeSampleContext());
       expect(out.generatedBy).toBe('llm');
-      expect(out.modelName).toBe('gpt-6-luna');
-      // 3 Gemini attempts (initial + 2 retries), 1 OpenAI fallback attempt
+      expect(out.providerName).toBe('groq');
+      expect(out.modelName).toBe('llama-3.3-70b-versatile');
+      // 3 Gemini attempts (initial + 2 retries), 1 Groq fallback attempt, 0 OpenAI attempts
       expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(3);
-      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(1);
+      expect(urls.filter((u) => u.includes('api.groq.com'))).toHaveLength(1);
+      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(0);
     })
   );
 
@@ -790,7 +803,8 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     'handles retry exhaustion and both providers unavailable cleanly with deterministic fallback',
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-test-key-both-down';
-      process.env.OPENAI_API_KEY = 'openai-test-key-both-down';
+      process.env.GROQ_API_KEY = 'groq-test-key-both-down';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
 
       setAiResilienceHooksForTests({
         sleep: async () => undefined,
@@ -807,7 +821,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       expect(out.generatedBy).toBe('deterministic_fallback');
       expect(out.recommendation).toBeTruthy();
       expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(3);
-      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(3);
+      expect(urls.filter((u) => u.includes('api.groq.com'))).toHaveLength(3);
     })
   );
 
@@ -815,7 +829,8 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
     'does not retry permanent 401 auth errors or quota exhaustion and opens cooldown circuit with recovery',
     withCleanAiEnv(async () => {
       process.env.GEMINI_API_KEY = 'gem-secret-auth-err';
-      process.env.OPENAI_API_KEY = 'openai-secret-quota-err';
+      process.env.GROQ_API_KEY = 'groq-secret-quota-err';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
 
       let fakeNow = 1_000_000;
       setAiResilienceHooksForTests({
@@ -849,7 +864,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
         );
       }) as typeof fetch;
 
-      // Call 1: 401 on Gemini (1 attempt, no retries) -> immediate fallback to OpenAI 429 credit_balance_exhausted (1 attempt, no retries)
+      // Call 1: 401 on Gemini (1 attempt, no retries) -> immediate fallback to Groq 429 quota_exhausted (1 attempt, no retries)
       const first = await generateRecommendation(makeSampleContext(140));
       expect(first.generatedBy).toBe('deterministic_fallback');
       expect(calls).toHaveLength(2);
@@ -860,7 +875,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       expect(calls).toHaveLength(2);
       const degradedStatus = getAiProviderStatus();
       expect(degradedStatus.providers.gemini.status).toBe('degraded_cooldown');
-      expect(degradedStatus.providers.openai.status).toBe('degraded_cooldown');
+      expect(degradedStatus.providers.groq.status).toBe('degraded_cooldown');
 
       // Advance clock past cooldown -> half-open automatic recovery on Gemini succeeds
       fakeNow += 300_000;
@@ -944,10 +959,11 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
   );
 
   it(
-    'preserves AI_PRIMARY_PROVIDER=openai preference and falls back cleanly on timeout',
+    'preserves AI_PRIMARY_PROVIDER=groq preference and falls back cleanly on timeout',
     withCleanAiEnv(async () => {
-      process.env.AI_PRIMARY_PROVIDER = 'openai';
-      process.env.OPENAI_API_KEY = 'openai-pref-key';
+      process.env.AI_PRIMARY_PROVIDER = 'groq';
+      process.env.GROQ_API_KEY = 'groq-pref-key';
+      process.env.GROQ_MODEL = 'llama-3.3-70b-versatile';
       process.env.GEMINI_API_KEY = 'gemini-fallback-key';
 
       setAiResilienceHooksForTests({
@@ -959,7 +975,7 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
         const url = String(input);
         urls.push(url);
-        if (url.includes('api.openai.com')) {
+        if (url.includes('api.groq.com')) {
           const abortErr = new Error('The operation was aborted');
           abortErr.name = 'AbortError';
           throw abortErr;
@@ -972,9 +988,10 @@ describe('AERIS AI Provider Modernization & Resilience', () => {
 
       const out = await generateRecommendation(makeSampleContext(150));
       expect(out.generatedBy).toBe('llm');
+      expect(out.providerName).toBe('gemini');
       expect(out.modelName).toBe('gemini-4-hydrogen');
-      expect(urls[0]).toContain('api.openai.com');
-      expect(urls.filter((u) => u.includes('api.openai.com'))).toHaveLength(3);
+      expect(urls[0]).toContain('api.groq.com');
+      expect(urls.filter((u) => u.includes('api.groq.com'))).toHaveLength(3);
       expect(urls.filter((u) => u.includes('googleapis'))).toHaveLength(1);
     })
   );
