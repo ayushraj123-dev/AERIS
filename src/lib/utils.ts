@@ -100,6 +100,12 @@ export function getProvenanceBadge(provenance: DataProvenance): {
         className: 'bg-[#E2EAF3] text-[#1E3A8A] border-[#93C5FD]',
         description: 'Regional chemical transport / reanalysis estimate',
       };
+    case 'unavailable':
+      return {
+        label: 'Unavailable',
+        className: 'bg-[#E2EAF3] text-[#475569] border-[#CBD5E1]',
+        description: 'Upstream weather telemetry temporarily unavailable',
+      };
     case 'sample':
       return {
         label: 'Sample Data',

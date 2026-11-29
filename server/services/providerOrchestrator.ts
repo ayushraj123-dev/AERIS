@@ -433,7 +433,7 @@ export async function executeProviderFetch<T>(options: {
               throw err;
             }
             lastErr = err;
-          } else if (err instanceof DOMException && err.name === 'AbortError') {
+          } else if (err instanceof Error && err.name === 'AbortError') {
             lastErr = new ProviderRequestError(`${policy.displayName} timed out`, 'timeout');
           } else {
             lastErr = new ProviderRequestError(

@@ -9,10 +9,12 @@ import type {
   MapGridPoint,
   MapGridResponse,
   MeasuredStationSummary,
+  WeatherMetrics,
 } from '../../shared/types.js';
 import {
   coordCacheKey,
   executeProviderFetch,
+  ProviderRequestError,
   readCompliantCache,
   resetProviderOrchestratorForTests,
   writeCompliantCache,
@@ -397,8 +399,9 @@ export function buildSampleSnapshot(location: LocationInfo, reason: string): Air
       precipitationMm: 0.0,
       surfacePressureHpa: 1018,
       weatherTimestamp: now.toISOString(),
-      boundaryLayerNote: buildBoundaryLayerNote(5.2, 74),
+      boundaryLayerNote: `${buildBoundaryLayerNote(5.2, 74)} (Illustrative sample weather values.)`,
       provenance: 'sample',
+      availability: 'sample',
     },
     hourlyTrend,
   };
@@ -635,6 +638,73 @@ interface OpenMeteoWxPayload {
   hourly?: { wind_speed_10m?: Array<number | null> };
 }
 
+function buildWeatherMetrics(params: {
+  wxData: OpenMeteoWxPayload | null;
+  wxIsStale: boolean;
+  wxErrorMsg: string | null;
+  fallbackUtcOffset?: number;
+}): WeatherMetrics {
+  const { wxData, wxIsStale, wxErrorMsg, fallbackUtcOffset } = params;
+  const current = wxData?.current;
+
+  const temperatureC = parseFiniteNumber(current?.temperature_2m);
+  const humidityPct = parseFiniteNumber(current?.relative_humidity_2m);
+  const windSpeedKmh = parseFiniteNumber(current?.wind_speed_10m);
+  const windDirectionDeg = parseFiniteNumber(current?.wind_direction_10m);
+  const precipitationMm = parseFiniteNumber(current?.precipitation);
+  const surfacePressureHpa = parseFiniteNumber(current?.surface_pressure);
+
+  const weatherTimestamp = current?.time
+    ? formatOffsetIso(current.time, wxData?.utc_offset_seconds ?? fallbackUtcOffset)
+    : undefined;
+
+  const coreCount = [temperatureC, humidityPct, windSpeedKmh].filter((v) => v !== null).length;
+
+  if (!wxData || !current || coreCount === 0) {
+    const reason = wxErrorMsg || 'Open-Meteo Weather telemetry temporarily unavailable';
+    return {
+      temperatureC: null,
+      humidityPct: null,
+      windSpeedKmh: null,
+      windDirectionDeg: null,
+      precipitationMm: null,
+      surfacePressureHpa: null,
+      weatherTimestamp,
+      boundaryLayerNote: `${reason}; check local weather updates before outdoor exertion.`,
+      provenance: 'unavailable',
+      availability: 'unavailable',
+      unavailableReason: reason,
+    };
+  }
+
+  const availability: WeatherMetrics['availability'] = wxIsStale
+    ? 'cached'
+    : coreCount < 3
+    ? 'partial'
+    : 'fresh';
+
+  const baseNote = buildBoundaryLayerNote(windSpeedKmh, humidityPct);
+  const boundaryLayerNote = wxIsStale
+    ? `${baseNote} (Cached weather from ${weatherTimestamp ?? 'recent fetch'}.)`
+    : coreCount < 3
+    ? `${baseNote} (Partial weather telemetry; some sensors omitted.)`
+    : baseNote;
+
+  return {
+    temperatureC,
+    humidityPct,
+    windSpeedKmh,
+    windDirectionDeg,
+    precipitationMm,
+    surfacePressureHpa,
+    weatherTimestamp,
+    boundaryLayerNote,
+    provenance: 'modeled',
+    availability,
+    ...(wxIsStale ? { isStale: true } : {}),
+  };
+}
+
 export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<AirQualitySnapshot> {
   const cKey = coordCacheKey(location.latitude, location.longitude, 2);
   const exactInFlightKey = `${location.latitude.toFixed(3)},${location.longitude.toFixed(3)}`;
@@ -654,6 +724,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
 
     let aqErrorMsg: string | null = null;
     let aqIsStale = false;
+    let wxErrorMsg: string | null = null;
     let wxIsStale = false;
 
     // 1. Open-Meteo CAMS Air Quality (persistent cache + SWR; never blocks WAQI)
@@ -706,7 +777,10 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           url: weatherUrl,
           parse: async (res) => {
             const data = (await res.json()) as OpenMeteoWxPayload;
-            return { data, observationTime: data.current?.time ?? null };
+            if (!data || typeof data !== 'object' || !data.current || typeof data.current !== 'object') {
+              throw new ProviderRequestError('Malformed Open-Meteo Weather response', 'parse_error');
+            }
+            return { data, observationTime: data.current.time ?? null };
           },
         });
         await writeCompliantCache({
@@ -720,7 +794,8 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           staleTtlMs: SNAPSHOT_STALE_TTL_MS,
         });
         return fresh;
-      } catch {
+      } catch (err) {
+        wxErrorMsg = err instanceof Error ? err.message : 'Open-Meteo Weather unavailable';
         if (cachedWx) {
           wxIsStale = true;
           return cachedWx.data;
@@ -797,11 +872,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
       openaqPromise,
     ]);
 
-    const wxCurrent = wxData?.current ?? {};
     const wxHourlyWind = wxData?.hourly?.wind_speed_10m ?? [];
-    const wxUtcOffset = wxData?.utc_offset_seconds;
-    const windKmh = wxCurrent.wind_speed_10m ?? null;
-    const humidityPct = wxCurrent.relative_humidity_2m ?? null;
 
     const observations: CanonicalObservation[] = [];
     const attributionNotes: string[] = [];
@@ -875,19 +946,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           },
           observations,
           airQuality: partialAirQuality,
-          weather: {
-            temperatureC: wxCurrent.temperature_2m ?? null,
-            humidityPct,
-            windSpeedKmh: windKmh,
-            windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
-            precipitationMm: wxCurrent.precipitation ?? null,
-            surfacePressureHpa: wxCurrent.surface_pressure ?? null,
-            weatherTimestamp: wxCurrent.time
-              ? formatOffsetIso(wxCurrent.time, wxUtcOffset)
-              : undefined,
-            boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
-            provenance: wxData ? 'modeled' : 'sample',
-          },
+          weather: buildWeatherMetrics({ wxData, wxIsStale, wxErrorMsg }),
           hourlyTrend: [],
         };
       }
@@ -1019,19 +1078,12 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
       ...(stationSearchNote ? { stationSearchNote } : {}),
       observations,
       airQuality,
-      weather: {
-        temperatureC: wxCurrent.temperature_2m ?? null,
-        humidityPct,
-        windSpeedKmh: windKmh,
-        windDirectionDeg: wxCurrent.wind_direction_10m ?? null,
-        precipitationMm: wxCurrent.precipitation ?? null,
-        surfacePressureHpa: wxCurrent.surface_pressure ?? null,
-        weatherTimestamp: wxCurrent.time
-          ? formatOffsetIso(wxCurrent.time, wxUtcOffset ?? utcOffset)
-          : undefined,
-        boundaryLayerNote: buildBoundaryLayerNote(windKmh, humidityPct),
-        provenance: wxData ? 'modeled' : 'sample',
-      },
+      weather: buildWeatherMetrics({
+        wxData,
+        wxIsStale,
+        wxErrorMsg,
+        fallbackUtcOffset: utcOffset,
+      }),
       hourlyTrend,
     };
   })();

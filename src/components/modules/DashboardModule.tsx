@@ -334,9 +334,43 @@ export function DashboardModule() {
                     <CloudFog className="h-3.5 w-3.5 text-[#0284C7]" />
                     Boundary Dispersion
                   </span>
-                  <Badge className={getProvenanceBadge(weather.provenance).className}>
-                    {getProvenanceBadge(weather.provenance).label}
-                  </Badge>
+                  {(() => {
+                    const availability =
+                      weather.availability ??
+                      (weather.provenance === 'unavailable'
+                        ? 'unavailable'
+                        : weather.isStale
+                        ? 'cached'
+                        : weather.provenance === 'sample'
+                        ? 'sample'
+                        : 'fresh');
+                    if (availability === 'unavailable') {
+                      return (
+                        <Badge className="bg-[#E2EAF3] text-[#475569] border-[#CBD5E1]">
+                          Unavailable
+                        </Badge>
+                      );
+                    }
+                    if (availability === 'partial') {
+                      return (
+                        <Badge className="bg-[#FEF3C7] text-[#92400E] border-[#F59E0B]/45">
+                          Partial Data
+                        </Badge>
+                      );
+                    }
+                    if (availability === 'cached') {
+                      return (
+                        <Badge className="bg-[#E0F2FE] text-[#075985] border-[#0EA5E9]/40">
+                          Cached
+                        </Badge>
+                      );
+                    }
+                    return (
+                      <Badge className={getProvenanceBadge(weather.provenance).className}>
+                        {getProvenanceBadge(weather.provenance).label}
+                      </Badge>
+                    );
+                  })()}
                 </div>
 
                 <div className="grid grid-cols-3 gap-2 text-xs">

@@ -1,4 +1,5 @@
-export type DataProvenance = 'measured' | 'forecast' | 'modeled' | 'sample';
+export type DataProvenance = 'measured' | 'forecast' | 'modeled' | 'sample' | 'unavailable';
+export type WeatherAvailability = 'fresh' | 'cached' | 'partial' | 'sample' | 'unavailable';
 
 export type AqiCategory =
   | 'Good'
@@ -46,6 +47,9 @@ export interface WeatherMetrics {
   weatherTimestamp?: string;
   boundaryLayerNote: string;
   provenance: DataProvenance;
+  availability?: WeatherAvailability;
+  isStale?: boolean;
+  unavailableReason?: string;
 }
 
 export interface MapGridPoint {
