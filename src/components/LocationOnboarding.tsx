@@ -22,6 +22,7 @@ import {
 } from '@/lib/locationService';
 import type { LocationInfo } from '../../shared/types';
 import { AtmosphericCanvas } from './AtmosphericCanvas';
+import { ThemeToggle } from './ThemeToggle';
 import { AERIS_SPRING, LivePulse } from './ui/motion';
 import { Badge, Button, Input, Surface } from '@/components/ui/primitives';
 
@@ -195,6 +196,8 @@ export function LocationOnboarding() {
                   </Button>
                 </div>
               )}
+
+              <ThemeToggle />
             </div>
           </div>
 

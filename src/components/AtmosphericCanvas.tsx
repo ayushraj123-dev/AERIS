@@ -54,7 +54,7 @@ export function AtmosphericCanvas({
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed inset-0 overflow-hidden z-0 bg-[#EDF2F8]"
+      className="pointer-events-none fixed inset-0 overflow-hidden z-0 bg-[var(--aeris-bg)] transition-colors duration-200"
     >
       {/* Crisp subtle sky-chart dot matrix (solid SVG circles, zero CSS blur) */}
       <svg className="absolute inset-0 h-full w-full" xmlns="http://www.w3.org/2000/svg">

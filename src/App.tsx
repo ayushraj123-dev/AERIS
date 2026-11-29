@@ -3,7 +3,9 @@ import { AnimatePresence, MotionConfig } from 'framer-motion';
 import { Loader2, Wind } from 'lucide-react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { AerisProvider, useAeris } from '@/context/AerisContext';
+import { ThemeProvider } from '@/context/ThemeContext';
 import { LayoutShell } from '@/components/LayoutShell';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { LocationOnboarding } from '@/components/LocationOnboarding';
 import { AtmosphericCanvas } from '@/components/AtmosphericCanvas';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
@@ -241,6 +243,7 @@ function AerisRoot() {
                   Sign In
                 </button>
               )}
+              <ThemeToggle />
             </div>
           </div>
           <Suspense fallback={<ModuleSkeleton />}>
@@ -281,11 +284,13 @@ export default function App() {
   return (
     <ErrorBoundary>
       <MotionConfig reducedMotion="user">
-        <AuthProvider>
-          <AerisProvider>
-            <AerisRoot />
-          </AerisProvider>
-        </AuthProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <AerisProvider>
+              <AerisRoot />
+            </AerisProvider>
+          </AuthProvider>
+        </ThemeProvider>
       </MotionConfig>
     </ErrorBoundary>
   );

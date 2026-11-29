@@ -14,10 +14,18 @@
   --aeris-surface-recessed: #e2eaf3;
   --aeris-surface-ink: #0e1726;
   --aeris-border: #d3dce8;
+  --aeris-border-subtle: #e2eaf3;
   --aeris-border-strong: #0e1726;
   --aeris-text: #0e1726;
   --aeris-text-secondary: #334155;
   --aeris-text-muted: #64748b;
+  --aeris-input-bg: #ffffff;
+  --aeris-placeholder: #64748b;
+  --aeris-focus-ring: rgba(14, 165, 233, 0.25);
+  --aeris-shadow-sm: 0 6px 20px rgba(14, 23, 38, 0.05);
+  --aeris-shadow-md: 0 12px 32px rgba(14, 23, 38, 0.08);
+  --aeris-shadow-lg: 0 20px 48px rgba(14, 23, 38, 0.16);
+  --aeris-overlay: rgba(14, 23, 38, 0.35);
   --aeris-sky: #0284c7;
   --aeris-sky-bright: #0ea5e9;
   --aeris-mint: #059669;
@@ -28,6 +36,36 @@
   --aeris-cobalt: #1d4ed8;
 }
 
+[data-theme='dark'] {
+  color-scheme: dark;
+  --aeris-bg: #0b1120;
+  --aeris-surface: #111827;
+  --aeris-surface-elevated: #172033;
+  --aeris-surface-recessed: #0f172a;
+  --aeris-surface-ink: #1e293b;
+  --aeris-border: rgba(148, 163, 184, 0.18);
+  --aeris-border-subtle: rgba(148, 163, 184, 0.12);
+  --aeris-border-strong: rgba(148, 163, 184, 0.36);
+  --aeris-text: #f1f5f9;
+  --aeris-text-secondary: #cbd5e1;
+  --aeris-text-muted: #94a3b8;
+  --aeris-input-bg: #0f172a;
+  --aeris-placeholder: #64748b;
+  --aeris-focus-ring: rgba(56, 189, 248, 0.3);
+  --aeris-shadow-sm: 0 6px 20px rgba(2, 6, 23, 0.45);
+  --aeris-shadow-md: 0 12px 32px rgba(2, 6, 23, 0.55);
+  --aeris-shadow-lg: 0 20px 48px rgba(2, 6, 23, 0.72);
+  --aeris-overlay: rgba(2, 6, 23, 0.72);
+  --aeris-sky: #38bdf8;
+  --aeris-sky-bright: #38bdf8;
+  --aeris-mint: #34d399;
+  --aeris-mint-bright: #34d399;
+  --aeris-tangerine: #fb923c;
+  --aeris-amber: #fbbf24;
+  --aeris-coral: #fb7185;
+  --aeris-cobalt: #60a5fa;
+}
+
 html,
 body {
   background-color: var(--aeris-bg);
@@ -35,6 +73,7 @@ body {
   font-family: var(--font-sans);
   min-height: 100vh;
   overflow-x: hidden;
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 .tabular-nums {
@@ -152,4 +191,164 @@ body {
 }
 .leaflet-control-attribution a {
   color: #1d4ed8 !important;
+}
+
+/* ==========================================================================
+   Dark Theme Semantic & Component Adaptation
+   ========================================================================== */
+[data-theme='dark'] ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+}
+[data-theme='dark'] ::-webkit-scrollbar-thumb:hover {
+  background: rgba(56, 189, 248, 0.55);
+}
+
+/* Surfaces & Backgrounds */
+[data-theme='dark'] .bg-white {
+  background-color: var(--aeris-surface) !important;
+}
+[data-theme='dark'] .bg-\[\#F7FAFD\],
+[data-theme='dark'] .bg-\[\#F8FAFC\] {
+  background-color: var(--aeris-surface-elevated) !important;
+}
+[data-theme='dark'] .bg-\[\#EDF2F8\],
+[data-theme='dark'] .bg-\[\#E2EAF3\],
+[data-theme='dark'] .bg-\[\#F1F5F9\] {
+  background-color: var(--aeris-surface-recessed) !important;
+}
+[data-theme='dark'] .hover\:bg-\[\#EDF2F8\]:hover,
+[data-theme='dark'] .hover\:bg-\[\#F7FAFD\]:hover,
+[data-theme='dark'] .hover\:bg-\[\#F8FAFC\]:hover {
+  background-color: var(--aeris-surface-elevated) !important;
+}
+
+/* Status & Accent Tints */
+[data-theme='dark'] .bg-\[\#EFF6FF\],
+[data-theme='dark'] .bg-\[\#E0F2FE\] {
+  background-color: rgba(14, 165, 233, 0.14) !important;
+}
+[data-theme='dark'] .bg-\[\#ECFDF5\],
+[data-theme='dark'] .bg-\[\#DCFCE7\] {
+  background-color: rgba(16, 185, 129, 0.14) !important;
+}
+[data-theme='dark'] .bg-\[\#FFFBEB\],
+[data-theme='dark'] .bg-\[\#FEF3C7\] {
+  background-color: rgba(245, 158, 11, 0.14) !important;
+}
+[data-theme='dark'] .bg-\[\#FFEDD5\] {
+  background-color: rgba(249, 115, 22, 0.15) !important;
+}
+[data-theme='dark'] .bg-\[\#FFE4E6\],
+[data-theme='dark'] .bg-\[\#FFF1F2\],
+[data-theme='dark'] .hover\:bg-\[\#FFE4E6\]:hover {
+  background-color: rgba(244, 63, 94, 0.16) !important;
+}
+
+/* Borders */
+[data-theme='dark'] .border-\[\#D3DCE8\],
+[data-theme='dark'] .border-\[\#E2EAF3\],
+[data-theme='dark'] .border-\[\#CBD5E1\],
+[data-theme='dark'] .border-\[\#E2E8F0\] {
+  border-color: var(--aeris-border) !important;
+}
+
+/* Typography */
+[data-theme='dark'] .text-\[\#0E1726\],
+[data-theme='dark'] .text-\[\#0F172A\],
+[data-theme='dark'] .text-\[\#1E293B\] {
+  color: var(--aeris-text) !important;
+}
+[data-theme='dark'] .text-\[\#334155\],
+[data-theme='dark'] .text-\[\#475569\] {
+  color: var(--aeris-text-secondary) !important;
+}
+[data-theme='dark'] .text-\[\#64748B\] {
+  color: var(--aeris-text-muted) !important;
+}
+[data-theme='dark'] .text-\[\#1D4ED8\],
+[data-theme='dark'] .text-\[\#0284C7\],
+[data-theme='dark'] .text-\[\#075985\] {
+  color: #38bdf8 !important;
+}
+[data-theme='dark'] .text-\[\#059669\],
+[data-theme='dark'] .text-\[\#065F46\] {
+  color: #34d399 !important;
+}
+[data-theme='dark'] .text-\[\#9F1239\] {
+  color: #fda4af !important;
+}
+[data-theme='dark'] .text-\[\#92400E\] {
+  color: #fcd34d !important;
+}
+[data-theme='dark'] .text-\[\#9A3412\] {
+  color: #fdba74 !important;
+}
+
+/* Form Controls */
+[data-theme='dark'] input:not([type='checkbox']):not([type='radio']):not([type='range']),
+[data-theme='dark'] select,
+[data-theme='dark'] textarea {
+  background-color: var(--aeris-input-bg) !important;
+  color: var(--aeris-text) !important;
+  border-color: var(--aeris-border) !important;
+}
+[data-theme='dark'] input::placeholder,
+[data-theme='dark'] textarea::placeholder {
+  color: var(--aeris-placeholder) !important;
+}
+
+/* Charts (Recharts) */
+[data-theme='dark'] .recharts-cartesian-grid line {
+  stroke: rgba(148, 163, 184, 0.16) !important;
+}
+[data-theme='dark'] .recharts-text {
+  fill: #94a3b8 !important;
+}
+[data-theme='dark'] .recharts-default-tooltip {
+  background-color: var(--aeris-surface-elevated) !important;
+  border-color: var(--aeris-border-strong) !important;
+  color: var(--aeris-text) !important;
+}
+
+/* Spatial Map (Leaflet) */
+[data-theme='dark'] .leaflet-container {
+  background: #0b1120;
+}
+[data-theme='dark'] .aeris-dark-tiles,
+[data-theme='dark'] .aeris-archival-tiles {
+  filter: invert(0.92) hue-rotate(180deg) saturate(0.85) contrast(0.95) brightness(0.92);
+}
+[data-theme='dark'] .leaflet-control-zoom {
+  border-color: var(--aeris-border) !important;
+  box-shadow: var(--aeris-shadow-md) !important;
+}
+[data-theme='dark'] .leaflet-control-zoom a {
+  background: var(--aeris-surface) !important;
+  color: var(--aeris-text) !important;
+  border-bottom-color: var(--aeris-border) !important;
+}
+[data-theme='dark'] .leaflet-control-zoom a:hover {
+  background: var(--aeris-surface-elevated) !important;
+  color: #38bdf8 !important;
+}
+[data-theme='dark'] .leaflet-control-attribution {
+  background: rgba(17, 24, 39, 0.9) !important;
+  color: var(--aeris-text-muted) !important;
+  border-color: var(--aeris-border) !important;
+}
+[data-theme='dark'] .leaflet-control-attribution a {
+  color: #38bdf8 !important;
+}
+[data-theme='dark'] .leaflet-popup-content-wrapper,
+[data-theme='dark'] .leaflet-popup-tip {
+  background: var(--aeris-surface-elevated) !important;
+  color: var(--aeris-text) !important;
+  border: 1px solid var(--aeris-border) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    transition: none !important;
+  }
 }

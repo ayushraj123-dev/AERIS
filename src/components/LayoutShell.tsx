@@ -38,6 +38,7 @@ import { PRESET_CITIES, requestBrowserLocation, searchCities } from '@/lib/locat
 import { cn, formatTimestamp, getAqiMeta, getProvenanceBadge } from '@/lib/utils';
 import type { LocationInfo } from '../../shared/types';
 import { AtmosphericCanvas } from './AtmosphericCanvas';
+import { ThemeToggle } from './ThemeToggle';
 import { AERIS_SNAPPY_SPRING, AERIS_SPRING, LivePulse } from './ui/motion';
 import { Button, Input } from './ui/primitives';
 
@@ -479,6 +480,8 @@ export function LayoutShell({ children }: { children: React.ReactNode }) {
                 <RefreshCw className={cn('h-3.5 w-3.5 text-[#0284C7]', loadingSnapshot && 'animate-spin')} />
                 <span className="hidden sm:inline">Sync</span>
               </Button>
+
+              <ThemeToggle />
 
               {/* Account Avatar Dropdown or Guest Auth Actions */}
               {user && profile ? (

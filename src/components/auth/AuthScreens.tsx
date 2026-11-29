@@ -20,6 +20,7 @@ import { useAuth } from '@/context/AuthContext';
 import type { AppRoute } from '@/lib/routes';
 import { cn } from '@/lib/utils';
 import { AtmosphericCanvas } from '@/components/AtmosphericCanvas';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { AERIS_SPRING, LivePulse } from '@/components/ui/motion';
 import { Badge, Button, Input, Surface } from '@/components/ui/primitives';
 
@@ -82,6 +83,10 @@ function AuthShell({
   return (
     <div className="relative min-h-screen flex items-center justify-center px-4 py-10">
       <AtmosphericCanvas activeModule="dashboard" usAqi={null} />
+
+      <div className="fixed top-4 right-4 z-30">
+        <ThemeToggle />
+      </div>
 
       <div className="relative z-10 w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         {/* Left Atmospheric Brand Column */}

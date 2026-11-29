@@ -415,8 +415,10 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
   it('distinguishes Gemini quota_exhausted, avoids retrying it, and separates AI vs environmental health in /api/health', async () => {
     resetAiServiceState();
     const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGroq = process.env.GROQ_API_KEY;
     const prevOpenAi = process.env.OPENAI_API_KEY;
     process.env.GEMINI_API_KEY = 'test-gemini-quota-key';
+    process.env.GROQ_API_KEY = '';
     process.env.OPENAI_API_KEY = '';
 
     let geminiCalls = 0;
@@ -517,6 +519,8 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
     } finally {
       if (prevGemini === undefined) delete process.env.GEMINI_API_KEY;
       else process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGroq === undefined) delete process.env.GROQ_API_KEY;
+      else process.env.GROQ_API_KEY = prevGroq;
       if (prevOpenAi === undefined) delete process.env.OPENAI_API_KEY;
       else process.env.OPENAI_API_KEY = prevOpenAi;
       resetAiServiceState();

@@ -517,8 +517,10 @@ describe('AERIS Core Intelligence & Validation', () => {
 
   it('answers asthma/respiratory and pollutant/budget queries cleanly in deterministic chat fallback', async () => {
     const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGroq = process.env.GROQ_API_KEY;
     const prevOpenAi = process.env.OPENAI_API_KEY;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
     delete process.env.OPENAI_API_KEY;
 
     try {
@@ -554,6 +556,7 @@ describe('AERIS Core Intelligence & Validation', () => {
       expect(budgetReply.content.toLowerCase()).toContain('corsi-rosenthal');
     } finally {
       if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
       if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
     }
   });
