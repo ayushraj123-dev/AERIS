@@ -167,6 +167,9 @@ describe('Multi-Provider Environmental Intelligence & Resilience', () => {
   });
 
   it('degrades to partial-live WAQI + Weather when Open-Meteo AQ returns HTTP 429', async () => {
+    process.env.OPEN_METEO_WEATHER_PROXY_URL =
+      'https://aeris-weather-proxy.ayushraj20062007.workers.dev/weather';
+    process.env.OPEN_METEO_WEATHER_PROXY_SECRET = 'test-proxy-secret';
     globalThis.fetch = (async (input: string | URL) => {
       const url = String(input);
       if (url.includes('air-quality-api.open-meteo.com')) {

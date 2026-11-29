@@ -347,27 +347,41 @@ export function DashboardModule() {
                     if (availability === 'unavailable') {
                       return (
                         <Badge className="bg-[#E2EAF3] text-[#475569] border-[#CBD5E1]">
-                          Unavailable
+                          UNAVAILABLE
                         </Badge>
                       );
                     }
                     if (availability === 'partial') {
                       return (
                         <Badge className="bg-[#FEF3C7] text-[#92400E] border-[#F59E0B]/45">
-                          Partial Data
+                          PARTIAL DATA
                         </Badge>
                       );
                     }
                     if (availability === 'cached') {
                       return (
                         <Badge className="bg-[#E0F2FE] text-[#075985] border-[#0EA5E9]/40">
-                          Cached
+                          CACHED
+                        </Badge>
+                      );
+                    }
+                    if (availability === 'sample' || weather.provenance === 'sample') {
+                      return (
+                        <Badge className={getProvenanceBadge('sample').className}>
+                          SAMPLE DATA
+                        </Badge>
+                      );
+                    }
+                    if (weather.providerSource === 'met_no_weather') {
+                      return (
+                        <Badge className={getProvenanceBadge('modeled').className}>
+                          MODELED — MET Norway
                         </Badge>
                       );
                     }
                     return (
                       <Badge className={getProvenanceBadge(weather.provenance).className}>
-                        {getProvenanceBadge(weather.provenance).label}
+                        MODELED — Open-Meteo
                       </Badge>
                     );
                   })()}
@@ -426,6 +440,14 @@ export function DashboardModule() {
                 </div>
 
                 <p className="text-xs text-[#334155] leading-relaxed">{weather.boundaryLayerNote}</p>
+                {(weather.attribution || weather.weatherTimestamp) && (
+                  <p className="font-mono text-[10px] text-[#64748B] tabular-nums">
+                    {weather.attribution ?? 'Weather Forecast'}
+                    {weather.weatherTimestamp
+                      ? ` · Forecast: ${formatTimestamp(weather.weatherTimestamp, snapshot.location.timezone)}`
+                      : ''}
+                  </p>
+                )}
               </div>
             </div>
           </div>

@@ -9,6 +9,7 @@ import type {
 export type PersistableProvider =
   | 'open_meteo_aq'
   | 'open_meteo_weather'
+  | 'met_no_weather'
   | 'openaq'
   | 'xkdr'
   | 'geocode'
@@ -90,9 +91,35 @@ const PROVIDER_POLICIES: Record<ProviderId, ProviderPolicy> = {
     timeoutMs: 7000,
     maxRetries: 1,
     failureThreshold: 3,
-    cooldownMs: 120_000,
+    cooldownMs: 180_000,
     attribution: 'Open-Meteo Weather Forecast',
     termsNote: 'Meteorological context; persistent cache + SWR enabled.',
+  },
+  cloudflare_weather_proxy: {
+    provider: 'cloudflare_weather_proxy',
+    displayName: 'Cloudflare Weather Proxy',
+    dataType: 'weather',
+    cacheEligible: false,
+    maxConcurrent: 3,
+    timeoutMs: 8500,
+    maxRetries: 1,
+    failureThreshold: 3,
+    cooldownMs: 120_000,
+    attribution: 'Open-Meteo Weather via Cloudflare Worker',
+    termsNote: 'Edge-cached proxy for Open-Meteo Weather; shared-secret authenticated.',
+  },
+  met_no_weather: {
+    provider: 'met_no_weather',
+    displayName: 'MET Norway Locationforecast',
+    dataType: 'weather',
+    cacheEligible: true,
+    maxConcurrent: 2,
+    timeoutMs: 7500,
+    maxRetries: 1,
+    failureThreshold: 3,
+    cooldownMs: 300_000,
+    attribution: 'MET Norway Locationforecast 2.0',
+    termsNote: 'Modeled forecast backup; minimum 3h identical-coordinate interval + Expires/If-Modified-Since.',
   },
   rainviewer: {
     provider: 'rainviewer',
@@ -190,6 +217,16 @@ export function isProviderConfigured(provider: ProviderId): boolean {
       return Boolean((process.env.OPENAQ_API_KEY || '').trim());
     case 'xkdr':
       return Boolean((process.env.XKDR_API_KEY || '').trim() || process.env.VITEST !== 'true');
+    case 'cloudflare_weather_proxy':
+      return Boolean(
+        (process.env.OPEN_METEO_WEATHER_PROXY_URL || '').trim() &&
+          (process.env.OPEN_METEO_WEATHER_PROXY_SECRET || '').trim()
+      );
+    case 'met_no_weather':
+      return Boolean(
+        (process.env.METNO_USER_AGENT || '').trim() ||
+          'AERIS/1.0 (https://aeris-inm2.onrender.com; https://aeris-inm2.onrender.com/contact)'
+      );
     case 'open_meteo_aq':
     case 'open_meteo_weather':
     case 'rainviewer':
@@ -248,6 +285,7 @@ export function recordProviderSuccess(
   state.circuitState = 'closed';
   state.consecutiveFailures = 0;
   state.circuitOpenUntilMs = 0;
+  state.cooldownUntilMs = 0;
   state.lastSuccessAt = nowIso;
   state.lastFetchTime = nowIso;
   if (observationTime) {
@@ -255,6 +293,62 @@ export function recordProviderSuccess(
   }
   state.lastErrorCategory = null;
   state.lastErrorMessage = null;
+
+  void getDb()
+    .then((db) => db.run(`DELETE FROM provider_circuit_state WHERE provider = ?`, [provider]))
+    .catch(() => {});
+}
+
+function persistCircuitCooldown(
+  provider: ProviderId,
+  untilMs: number,
+  category: ProviderErrorCategory,
+  message: string
+): void {
+  const epochAtWrite = testCacheEpoch;
+  void getDb()
+    .then((db) => {
+      if (epochAtWrite !== testCacheEpoch) return;
+      return db.run(
+        `INSERT INTO provider_circuit_state (provider, cooldown_until, last_error_category, last_error_message, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(provider) DO UPDATE SET
+           cooldown_until = excluded.cooldown_until,
+           last_error_category = excluded.last_error_category,
+           last_error_message = excluded.last_error_message,
+           updated_at = excluded.updated_at`,
+        [provider, new Date(untilMs).toISOString(), category, message, new Date().toISOString()]
+      );
+    })
+    .catch(() => {});
+}
+
+export async function hydrateProviderCircuitState(provider: ProviderId): Promise<void> {
+  if (testCacheEpoch > 0) return;
+  const state = getState(provider);
+  if (state.cooldownUntilMs > Date.now()) return;
+  try {
+    const db = await getDb();
+    const row = await db.get<{
+      cooldown_until: string | null;
+      last_error_category: ProviderErrorCategory | null;
+      last_error_message: string | null;
+    }>(
+      `SELECT cooldown_until, last_error_category, last_error_message FROM provider_circuit_state WHERE provider = ?`,
+      [provider]
+    );
+    if (!row?.cooldown_until) return;
+    const untilMs = Date.parse(row.cooldown_until);
+    if (Number.isFinite(untilMs) && untilMs > Date.now()) {
+      state.cooldownUntilMs = untilMs;
+      state.circuitOpenUntilMs = untilMs;
+      state.circuitState = 'open';
+      state.lastErrorCategory = row.last_error_category;
+      state.lastErrorMessage = row.last_error_message;
+    }
+  } catch {
+    // Non-fatal
+  }
 }
 
 export function recordProviderFailure(
@@ -278,12 +372,14 @@ export function recordProviderFailure(
     state.cooldownUntilMs = Math.max(state.cooldownUntilMs, now + cd);
     state.circuitState = 'open';
     state.circuitOpenUntilMs = state.cooldownUntilMs;
+    persistCircuitCooldown(provider, state.cooldownUntilMs, category, message);
     return;
   }
 
   if (state.consecutiveFailures >= policy.failureThreshold) {
     state.circuitState = 'open';
     state.circuitOpenUntilMs = now + (cooldownMsOverride ?? policy.cooldownMs);
+    persistCircuitCooldown(provider, state.circuitOpenUntilMs, category, message);
   }
 }
 
@@ -343,6 +439,7 @@ export async function executeProviderFetch<T>(options: {
   }
 
   const runPromise = (async (): Promise<T> => {
+    await hydrateProviderCircuitState(provider);
     const gate = canAttemptProvider(provider);
     if (!gate.allowed) {
       throw new ProviderRequestError(

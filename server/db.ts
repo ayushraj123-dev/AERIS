@@ -265,6 +265,64 @@ const MIGRATIONS: MigrationDefinition[] = [
       CREATE INDEX IF NOT EXISTS idx_provider_cache_provider ON provider_response_cache(provider, coord_key);
     `,
   },
+  {
+    version: '003',
+    name: 'met_no_weather_and_circuit_state',
+    sqliteSql: `
+      CREATE TABLE IF NOT EXISTS provider_response_cache_v3 (
+        cache_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider IN ('open_meteo_aq', 'open_meteo_weather', 'met_no_weather', 'openaq', 'xkdr', 'geocode', 'radar')),
+        data_type TEXT NOT NULL,
+        coord_key TEXT,
+        payload_json TEXT NOT NULL,
+        observed_at TEXT,
+        fetched_at TEXT NOT NULL,
+        fresh_until TEXT NOT NULL,
+        stale_until TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO provider_response_cache_v3 (cache_key, provider, data_type, coord_key, payload_json, observed_at, fetched_at, fresh_until, stale_until)
+      SELECT cache_key, provider, data_type, coord_key, payload_json, observed_at, fetched_at, fresh_until, stale_until FROM provider_response_cache;
+      DROP TABLE provider_response_cache;
+      ALTER TABLE provider_response_cache_v3 RENAME TO provider_response_cache;
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_stale ON provider_response_cache(stale_until);
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_provider ON provider_response_cache(provider, coord_key);
+
+      CREATE TABLE IF NOT EXISTS provider_circuit_state (
+        provider TEXT PRIMARY KEY,
+        cooldown_until TEXT,
+        last_error_category TEXT,
+        last_error_message TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+    postgresSql: `
+      CREATE TABLE IF NOT EXISTS provider_response_cache_v3 (
+        cache_key TEXT PRIMARY KEY,
+        provider TEXT NOT NULL CHECK(provider IN ('open_meteo_aq', 'open_meteo_weather', 'met_no_weather', 'openaq', 'xkdr', 'geocode', 'radar')),
+        data_type TEXT NOT NULL,
+        coord_key TEXT,
+        payload_json TEXT NOT NULL,
+        observed_at TEXT,
+        fetched_at TEXT NOT NULL,
+        fresh_until TEXT NOT NULL,
+        stale_until TEXT NOT NULL
+      );
+      INSERT INTO provider_response_cache_v3 (cache_key, provider, data_type, coord_key, payload_json, observed_at, fetched_at, fresh_until, stale_until)
+      SELECT cache_key, provider, data_type, coord_key, payload_json, observed_at, fetched_at, fresh_until, stale_until FROM provider_response_cache;
+      DROP TABLE provider_response_cache;
+      ALTER TABLE provider_response_cache_v3 RENAME TO provider_response_cache;
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_stale ON provider_response_cache(stale_until);
+      CREATE INDEX IF NOT EXISTS idx_provider_cache_provider ON provider_response_cache(provider, coord_key);
+
+      CREATE TABLE IF NOT EXISTS provider_circuit_state (
+        provider TEXT PRIMARY KEY,
+        cooldown_until TEXT,
+        last_error_category TEXT,
+        last_error_message TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `,
+  },
 ];
 
 /**

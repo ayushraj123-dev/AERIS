@@ -50,6 +50,8 @@ export interface WeatherMetrics {
   availability?: WeatherAvailability;
   isStale?: boolean;
   unavailableReason?: string;
+  providerSource?: 'open_meteo_weather' | 'met_no_weather' | 'sample' | 'unavailable';
+  attribution?: string;
 }
 
 export interface MapGridPoint {
@@ -105,6 +107,8 @@ export type ProviderId =
   | 'xkdr'
   | 'open_meteo_aq'
   | 'open_meteo_weather'
+  | 'cloudflare_weather_proxy'
+  | 'met_no_weather'
   | 'rainviewer';
 export type ProviderErrorCategory =
   | 'rate_limit'

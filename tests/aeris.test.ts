@@ -400,7 +400,7 @@ describe('AERIS Core Intelligence & Validation', () => {
         if (url.includes('air-quality-api.open-meteo.com')) {
           return new Response(JSON.stringify(openMeteoAqPayload), { status: 200 });
         }
-        if (url.includes('api.open-meteo.com')) {
+        if (url.includes('workers.dev') || url.includes('api.open-meteo.com')) {
           return new Response(JSON.stringify(openMeteoWxPayload), { status: 200 });
         }
         if (url.includes('api.waqi.info')) {
@@ -471,7 +471,7 @@ describe('AERIS Core Intelligence & Validation', () => {
         if (url.includes('air-quality-api.open-meteo.com')) {
           return new Response(JSON.stringify(openMeteoAqPayload), { status: 200 });
         }
-        if (url.includes('api.open-meteo.com')) {
+        if (url.includes('workers.dev') || url.includes('api.open-meteo.com')) {
           return new Response(JSON.stringify(openMeteoWxPayload), { status: 200 });
         }
         if (url.includes('api.waqi.info')) {
@@ -1005,7 +1005,12 @@ describe('AERIS Environmental Pipeline Caching, Deduplication & 429 Resilience',
     resetAirQualityCachesForTests();
     const prevFetch = globalThis.fetch;
     const prevWaqi = process.env.WAQI_API_TOKEN;
+    const prevProxyUrl = process.env.OPEN_METEO_WEATHER_PROXY_URL;
+    const prevProxySecret = process.env.OPEN_METEO_WEATHER_PROXY_SECRET;
     process.env.WAQI_API_TOKEN = 'test-waqi-token';
+    process.env.OPEN_METEO_WEATHER_PROXY_URL =
+      'https://aeris-weather-proxy.ayushraj20062007.workers.dev/weather';
+    process.env.OPEN_METEO_WEATHER_PROXY_SECRET = 'test-proxy-secret';
 
     let aqCalls = 0;
     let simulateAq429 = false;
@@ -1027,7 +1032,7 @@ describe('AERIS Environmental Pipeline Caching, Deduplication & 429 Resilience',
           { status: 200 }
         );
       }
-      if (url.includes('api.open-meteo.com')) {
+      if (url.includes('workers.dev') || url.includes('api.open-meteo.com')) {
         return new Response(
           JSON.stringify({
             utc_offset_seconds: 19800,
@@ -1100,6 +1105,11 @@ describe('AERIS Environmental Pipeline Caching, Deduplication & 429 Resilience',
       resetAirQualityCachesForTests();
       if (prevWaqi !== undefined) process.env.WAQI_API_TOKEN = prevWaqi;
       else delete process.env.WAQI_API_TOKEN;
+      if (prevProxyUrl !== undefined) process.env.OPEN_METEO_WEATHER_PROXY_URL = prevProxyUrl;
+      else delete process.env.OPEN_METEO_WEATHER_PROXY_URL;
+      if (prevProxySecret !== undefined)
+        process.env.OPEN_METEO_WEATHER_PROXY_SECRET = prevProxySecret;
+      else delete process.env.OPEN_METEO_WEATHER_PROXY_SECRET;
     }
   });
 });

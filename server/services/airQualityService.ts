@@ -16,9 +16,11 @@ import {
   executeProviderFetch,
   ProviderRequestError,
   readCompliantCache,
+  recordProviderSuccess,
   resetProviderOrchestratorForTests,
   writeCompliantCache,
 } from './providerOrchestrator.js';
+import { fetchMetNoWeather, type MetNoCachedPayload } from './metNoService.js';
 
 export const PRESET_LOCATIONS: LocationInfo[] = [
   {
@@ -136,6 +138,7 @@ export function haversineKm(lat1: number, lon1: number, lat2: number, lon2: numb
 }
 
 const SNAPSHOT_FRESH_TTL_MS = 10 * 60_000;
+const WEATHER_FRESH_TTL_MS = 30 * 60_000;
 const SNAPSHOT_STALE_TTL_MS = 6 * 3600_000;
 const GRID_FRESH_TTL_MS = 15 * 60_000;
 const GRID_STALE_TTL_MS = 6 * 3600_000;
@@ -402,6 +405,8 @@ export function buildSampleSnapshot(location: LocationInfo, reason: string): Air
       boundaryLayerNote: `${buildBoundaryLayerNote(5.2, 74)} (Illustrative sample weather values.)`,
       provenance: 'sample',
       availability: 'sample',
+      providerSource: 'sample',
+      attribution: 'AERIS Illustrative Sample Dataset',
     },
     hourlyTrend,
   };
@@ -642,9 +647,50 @@ function buildWeatherMetrics(params: {
   wxData: OpenMeteoWxPayload | null;
   wxIsStale: boolean;
   wxErrorMsg: string | null;
+  metNoResult?: { data: MetNoCachedPayload; isStale: boolean } | null;
   fallbackUtcOffset?: number;
 }): WeatherMetrics {
-  const { wxData, wxIsStale, wxErrorMsg, fallbackUtcOffset } = params;
+  const { wxData, wxIsStale, wxErrorMsg, metNoResult, fallbackUtcOffset } = params;
+
+  // Prefer fresh Open-Meteo; if unavailable, use fresh MET Norway; then stale cache
+  const useMetNo =
+    metNoResult &&
+    (!wxData || (wxIsStale && !metNoResult.isStale));
+
+  if (useMetNo && metNoResult) {
+    const m = metNoResult.data;
+    const coreCount = [m.temperatureC, m.humidityPct, m.windSpeedKmh].filter((v) => v !== null).length;
+    if (coreCount > 0) {
+      const availability: WeatherMetrics['availability'] = metNoResult.isStale
+        ? 'cached'
+        : coreCount < 3
+        ? 'partial'
+        : 'fresh';
+      const baseNote = buildBoundaryLayerNote(m.windSpeedKmh, m.humidityPct);
+      const boundaryLayerNote = metNoResult.isStale
+        ? `${baseNote} (Cached MET Norway forecast from ${m.forecastTime}.)`
+        : coreCount < 3
+        ? `${baseNote} (Partial MET Norway forecast; some fields omitted.)`
+        : baseNote;
+
+      return {
+        temperatureC: m.temperatureC,
+        humidityPct: m.humidityPct,
+        windSpeedKmh: m.windSpeedKmh,
+        windDirectionDeg: m.windDirectionDeg,
+        precipitationMm: m.precipitationMm,
+        surfacePressureHpa: m.surfacePressureHpa,
+        weatherTimestamp: m.forecastTime,
+        boundaryLayerNote,
+        provenance: 'modeled',
+        availability,
+        ...(metNoResult.isStale ? { isStale: true } : {}),
+        providerSource: 'met_no_weather',
+        attribution: 'MET Norway Locationforecast 2.0',
+      };
+    }
+  }
+
   const current = wxData?.current;
 
   const temperatureC = parseFiniteNumber(current?.temperature_2m);
@@ -661,7 +707,7 @@ function buildWeatherMetrics(params: {
   const coreCount = [temperatureC, humidityPct, windSpeedKmh].filter((v) => v !== null).length;
 
   if (!wxData || !current || coreCount === 0) {
-    const reason = wxErrorMsg || 'Open-Meteo Weather telemetry temporarily unavailable';
+    const reason = wxErrorMsg || 'Weather telemetry temporarily unavailable';
     return {
       temperatureC: null,
       humidityPct: null,
@@ -674,6 +720,7 @@ function buildWeatherMetrics(params: {
       provenance: 'unavailable',
       availability: 'unavailable',
       unavailableReason: reason,
+      providerSource: 'unavailable',
     };
   }
 
@@ -702,6 +749,8 @@ function buildWeatherMetrics(params: {
     provenance: 'modeled',
     availability,
     ...(wxIsStale ? { isStale: true } : {}),
+    providerSource: 'open_meteo_weather',
+    attribution: 'Open-Meteo Weather Forecast',
   };
 }
 
@@ -717,7 +766,6 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
   const work = (async (): Promise<AirQualitySnapshot> => {
     const fetchedAt = new Date().toISOString();
     const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${location.latitude}&longitude=${location.longitude}&current=us_aqi,european_aqi,pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone&hourly=pm10,pm2_5,us_aqi&past_hours=12&forecast_hours=24&timezone=auto`;
-    const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${location.latitude}&longitude=${location.longitude}&current=temperature_2m,relative_humidity_2m,precipitation,surface_pressure,wind_speed_10m,wind_direction_10m&hourly=wind_speed_10m&past_hours=12&forecast_hours=24&timezone=auto`;
 
     const waqiToken = (process.env.WAQI_API_TOKEN || process.env.WAQI_API_KEY || '').trim();
     const openaqKey = (process.env.OPENAQ_API_KEY || '').trim();
@@ -764,17 +812,35 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
       }
     })();
 
-    // 2. Open-Meteo Weather (persistent cache + SWR; independent of CAMS)
+    let metNoResult: { data: MetNoCachedPayload; isStale: boolean } | null = null;
+
+    // 2. Open-Meteo Weather via Cloudflare Worker proxy -> MET Norway -> stale cache (never bypasses proxy directly)
     const wxPromise = (async (): Promise<OpenMeteoWxPayload | null> => {
       const cachedWx = await readCompliantCache<OpenMeteoWxPayload>('open_meteo_weather', `wx:${cKey}`, true);
       if (cachedWx && !cachedWx.isStale) {
         return cachedWx.data;
       }
+
+      const proxyUrl = (process.env.OPEN_METEO_WEATHER_PROXY_URL || '').trim();
+      const proxySecret = (process.env.OPEN_METEO_WEATHER_PROXY_SECRET || '').trim();
+
       try {
+        if (!proxyUrl || !proxySecret) {
+          throw new ProviderRequestError(
+            'Open-Meteo Weather proxy unconfigured (OPEN_METEO_WEATHER_PROXY_URL / OPEN_METEO_WEATHER_PROXY_SECRET missing)',
+            'unconfigured'
+          );
+        }
+
+        const targetUrl = new URL(proxyUrl);
+        targetUrl.searchParams.set('latitude', location.latitude.toFixed(2));
+        targetUrl.searchParams.set('longitude', location.longitude.toFixed(2));
+
         const fresh = await executeProviderFetch<OpenMeteoWxPayload>({
-          provider: 'open_meteo_weather',
+          provider: 'cloudflare_weather_proxy',
           dedupeKey: `wx:${cKey}`,
-          url: weatherUrl,
+          url: targetUrl.toString(),
+          headers: { 'x-aeris-proxy-secret': proxySecret },
           parse: async (res) => {
             const data = (await res.json()) as OpenMeteoWxPayload;
             if (!data || typeof data !== 'object' || !data.current || typeof data.current !== 'object') {
@@ -783,6 +849,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
             return { data, observationTime: data.current.time ?? null };
           },
         });
+        recordProviderSuccess('open_meteo_weather', fresh.current?.time ?? null);
         await writeCompliantCache({
           provider: 'open_meteo_weather',
           cacheKey: `wx:${cKey}`,
@@ -790,12 +857,21 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           coordKey: cKey,
           payload: fresh,
           observedAt: fresh.current?.time ?? null,
-          freshTtlMs: SNAPSHOT_FRESH_TTL_MS,
+          freshTtlMs: WEATHER_FRESH_TTL_MS,
           staleTtlMs: SNAPSHOT_STALE_TTL_MS,
         });
         return fresh;
       } catch (err) {
         wxErrorMsg = err instanceof Error ? err.message : 'Open-Meteo Weather unavailable';
+
+        // Secondary independent backup: MET Norway Locationforecast (only called when primary fails or is unconfigured)
+        try {
+          metNoResult = await fetchMetNoWeather(location.latitude, location.longitude);
+        } catch (metErr) {
+          const metMsg = metErr instanceof Error ? metErr.message : 'MET Norway unavailable';
+          wxErrorMsg = `${wxErrorMsg}; ${metMsg}`;
+        }
+
         if (cachedWx) {
           wxIsStale = true;
           return cachedWx.data;
@@ -920,7 +996,10 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
             attributionNotes.push('OpenAQ v3 Open Air Quality Network');
           }
         }
-        if (wxData) {
+        const weatherMetrics = buildWeatherMetrics({ wxData, wxIsStale, wxErrorMsg, metNoResult });
+        if (weatherMetrics.providerSource === 'met_no_weather') {
+          attributionNotes.push('MET Norway Locationforecast 2.0');
+        } else if (wxData) {
           attributionNotes.push('Open-Meteo Weather Forecast');
         }
 
@@ -936,7 +1015,9 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           isFallbackSample: false,
           isPartialLive: true,
           fallbackReason: `${aqStatusMsg}. Showing live WAQI ground station AQI${
-            wxData ? ' and Open-Meteo Weather' : ''
+            weatherMetrics.availability !== 'unavailable'
+              ? ` and ${weatherMetrics.attribution ?? 'Weather'}`
+              : ''
           }; hourly CAMS trend unavailable.`,
           attributionNotes,
           measuredStation: {
@@ -946,7 +1027,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
           },
           observations,
           airQuality: partialAirQuality,
-          weather: buildWeatherMetrics({ wxData, wxIsStale, wxErrorMsg }),
+          weather: weatherMetrics,
           hourlyTrend: [],
         };
       }
@@ -966,7 +1047,18 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
     const currentEpoch = Date.parse(currentTimeStr);
 
     attributionNotes.push('Open-Meteo CAMS Atmospheric Model');
-    if (wxData) attributionNotes.push('Open-Meteo Weather Forecast');
+    const normalWeatherMetrics = buildWeatherMetrics({
+      wxData,
+      wxIsStale,
+      wxErrorMsg,
+      metNoResult,
+      fallbackUtcOffset: utcOffset,
+    });
+    if (normalWeatherMetrics.providerSource === 'met_no_weather') {
+      attributionNotes.push('MET Norway Locationforecast 2.0');
+    } else if (wxData) {
+      attributionNotes.push('Open-Meteo Weather Forecast');
+    }
 
     observations.push({
       provider: 'open_meteo_aq',
@@ -1078,12 +1170,7 @@ export async function fetchAirQualitySnapshot(location: LocationInfo): Promise<A
       ...(stationSearchNote ? { stationSearchNote } : {}),
       observations,
       airQuality,
-      weather: buildWeatherMetrics({
-        wxData,
-        wxIsStale,
-        wxErrorMsg,
-        fallbackUtcOffset: utcOffset,
-      }),
+      weather: normalWeatherMetrics,
       hourlyTrend,
     };
   })();
